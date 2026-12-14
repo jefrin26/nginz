@@ -14,6 +14,10 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${value.toFixed(value >= 100 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
+export function formatClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 export function timeAgo(ms: number | null | undefined): string {
   if (!ms) return "—";
   const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));

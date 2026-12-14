@@ -1,7 +1,11 @@
 # nginz: nginx data plane + Rust control plane on a shared bridge network.
 #
-#   cp .env.example .env    # then edit it
-#   podman compose up -d --build
+#   cp .env.example .env        # then edit it
+#   podman compose up -d        # rebuilds the UI, starts/updates the stack
+#   podman compose up -d --build # also rebuilds the Rust/nginx images
+#
+# The one-shot web-build container is recreated on every `up`, so frontend
+# changes never require an image rebuild.
 #
 # Podman-specific bits are marked; with Docker, delete the two `userns_mode`
 # lines and set NGINZ_CERTS_DIR to a directory readable by uid 10001.
@@ -15,10 +19,40 @@ networks:
 
 volumes:
   nginz-config:
-    # Match the name deploy/run.sh uses so the two launch paths share state.
+    # Match the Quadlet volume name so both launch paths share state.
     name: nginz-config
+  nginz-web:
+    # Compiled admin console, rebuilt by web-build on every compose up.
+    name: nginz-web
 
 services:
+  # One-shot frontend build. Sources are mounted read-only so the host's
+  # node_modules is never touched; only the named volume receives output.
+  web-build:
+    image: docker.io/library/node:22-alpine
+    container_name: nginz-web-build
+    restart: "no"
+    working_dir: /web
+    environment:
+      NPM_CONFIG_CACHE: /tmp/npm-cache
+    volumes:
+      - ./web/package.json:/web/package.json:ro,z
+      - ./web/package-lock.json:/web/package-lock.json:ro,z
+      - ./web/index.html:/web/index.html:ro,z
+      - ./web/vite.config.ts:/web/vite.config.ts:ro,z
+      - ./web/tsconfig.json:/web/tsconfig.json:ro,z
+      - ./web/src:/web/src:ro,z
+      - nginz-web:/app/web
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        npm ci --no-audit --no-fund
+        npm run build
+        rm -rf /app/web/*
+        cp -a /web/dist/. /app/web/
+
   nginx:
     build:
       context: ./nginx
@@ -50,7 +84,10 @@ services:
       - synapse-bridge
     userns_mode: "keep-id:uid=10001,gid=10001"
     depends_on:
-      - nginx
+      nginx:
+        condition: service_started
+      web-build:
+        condition: service_completed_successfully
     env_file:
       - .env
     environment:
@@ -65,6 +102,8 @@ services:
       # port is the fallback (and the only way in when NGINZ_ADDRESSES is empty).
       - "${NGINZ_CONSOLE_BIND:-127.0.0.1}:${NGINZ_CONSOLE_PORT:-8090}:8090"
     volumes:
+      # Freshly built UI from web-build; overrides the image's baked fallback.
+      - nginz-web:/app/web:ro,z
       - nginz-config:/config:U,z
       # Rootless Podman API of the user running compose.
       - "${NGINZ_PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock"

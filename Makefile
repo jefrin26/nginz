@@ -27,7 +27,8 @@ images:
 dev:
 	NGINZ_SOURCE=static NGINZ_CONFIG_DIR=/tmp/nginz-config cargo run -p nginz-app
 
-# Compose deployment (reads .env).
+# Compose deployment (reads .env). The web-build service in compose.yml is
+# recreated on every up, so frontend changes need no image rebuild.
 up:
 	podman compose up -d --build
 

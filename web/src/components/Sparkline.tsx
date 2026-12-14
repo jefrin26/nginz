@@ -1,27 +1,22 @@
+import { useId } from "react";
+import { areaPath, chartPoints, linePath } from "../lib/chart";
+
 type Props = {
   values: number[];
   height?: number;
   stroke?: string;
+  label?: string;
 };
 
-export function Sparkline({ values, height = 56, stroke = "var(--accent)" }: Props) {
-  const width = 640;
+export function Sparkline({ values, height = 38, stroke = "var(--accent)", label = "metric over time" }: Props) {
+  const gradientId = `spark-${useId().replace(/:/g, "")}`;
+  const width = 200;
+
   if (values.length < 2) {
-    return (
-      <div className="sparkline-empty" style={{ height }}>
-        gathering samples…
-      </div>
-    );
+    return <div className="sparkline-empty" style={{ height }} aria-hidden="true" />;
   }
-  const max = Math.max(...values, 1);
-  const step = width / (values.length - 1);
-  const points = values
-    .map((value, index) => {
-      const x = index * step;
-      const y = height - (value / max) * (height - 4) - 2;
-      return `${x.toFixed(2)},${y.toFixed(2)}`;
-    })
-    .join(" ");
+
+  const points = chartPoints(values, width, height, 3);
 
   return (
     <svg
@@ -30,14 +25,22 @@ export function Sparkline({ values, height = 56, stroke = "var(--accent)" }: Pro
       preserveAspectRatio="none"
       style={{ height }}
       role="img"
-      aria-label="request rate over time"
+      aria-label={label}
     >
-      <polyline
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={stroke} stopOpacity="0.28" />
+          <stop offset="100%" stopColor={stroke} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={areaPath(points, height)} fill={`url(#${gradientId})`} />
+      <path
+        d={linePath(points)}
         fill="none"
         stroke={stroke}
-        strokeWidth="1.75"
-        points={points}
+        strokeWidth={1.5}
         vectorEffect="non-scaling-stroke"
+        strokeLinejoin="round"
       />
     </svg>
   );

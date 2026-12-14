@@ -2,7 +2,8 @@
 
 A small, label-driven reverse proxy: **nginx as the data plane**, a **Rust
 control plane** that turns Podman labels into configuration, and a **read-only
-React admin console** for routes and live stats.
+React admin console** for routes and live stats. The console has a dedicated
+live monitor fed by the stats stream, and remembers your light or dark theme.
 
 It is deliberately not Traefik. There is no plugin system, no middleware
 stack, no ACME, no per-route metrics (yet), and no way to edit routes from the
@@ -62,8 +63,8 @@ single writer.
 
 ### Certificates
 
-Mount a certificates directory at `/etc/nginx/certs`. With compose and
-`deploy/run.sh` that directory is `NGINZ_CERTS_DIR` (default `./certs`).
+Mount a certificates directory at `/etc/nginx/certs`. With compose, that
+directory is `NGINZ_CERTS_DIR` (default `./certs`).
 `nginz.cert` is a slug, not a path:
 
 ```
@@ -163,19 +164,17 @@ Configure and run:
 ```sh
 cp .env.example .env
 $EDITOR .env                 # addresses, ports, certificates, admin password
-podman compose up -d --build
+podman compose up -d
 ```
 
-(or `podman-compose up -d --build` on installs where `podman compose` is not
-wired up). Tear down with `podman compose down`; volumes are kept.
+Plain `podman compose up -d` rebuilds the admin console on every run: Compose
+recreates the one-shot `web-build` container, which compiles the UI into the
+`nginz-web` volume. The control plane serves the new files from that volume
+without a restart. Use `podman compose up -d --build` only when the Rust or
+nginx sources change — that additionally rebuilds the two images.
 
-The equivalent direct script reads the same `.env`, and is useful when you do
-not want compose:
-
-```sh
-./deploy/run.sh              # --no-build to reuse images
-./deploy/stop.sh
-```
+(or `podman-compose up -d` on installs where `podman compose` is not wired up).
+Tear down with `podman compose down`; volumes are kept.
 
 After start, the admin console is at <http://127.0.0.1:8090> and, when
 `NGINZ_ADDRESSES` is set, on those names through nginx on ports 80/443.
@@ -231,7 +230,7 @@ systemctl --user start nginz-nginx nginz-control
 journalctl --user -u nginz-control -f
 ```
 
-The unit files encode the same flags as `deploy/run.sh`:
+The unit files encode the same flags as the Compose service:
 `RemapUsers=keep-id` with `RemapUid/RemapGid=10001`, `:z` volume labels for
 SELinux, the user's Podman socket, and loopback-only publishing for the console.
 They do not read `.env` automatically; add an absolute path to enable the
@@ -250,8 +249,8 @@ If you run Podman *inside* a container or on a system without SELinux
 relabelling, drop the `,z` / `:z` suffixes.
 
 `RemapUid`/`RemapGid` require Podman 4.5 or newer (and a matching Quadlet).
-On older releases, use `deploy/run.sh`, which passes the equivalent
-`--userns=keep-id:uid=10001,gid=10001` flag directly.
+Compose expresses the same mapping with
+`userns_mode: "keep-id:uid=10001,gid=10001"`.
 
 ### How requests reach a container
 
@@ -284,7 +283,7 @@ using the default bridge or host networking.
 `NGINZ_SOURCE=static` serves a fixed demo dataset and does not wait for the
 nginx agent, which makes it usable without Podman or nginx.
 
-Compose and `deploy/run.sh` also read `NGINZ_BIND_IP`, `NGINZ_HTTP_PORT`,
+Compose also reads `NGINZ_BIND_IP`, `NGINZ_HTTP_PORT`,
 `NGINZ_HTTPS_PORT`, `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT`,
 `NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
 

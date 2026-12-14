@@ -1,12 +1,13 @@
-import { requestsPerSecond, requestRateSeries } from "./selectors";
+import { requestsPerSecond, requestRatePoints, requestRateSeries } from "./selectors";
 import { useRoutesViewModel } from "./useRoutesViewModel";
-import { useStatsViewModel } from "./useStatsViewModel";
+import { useTelemetry } from "./TelemetryContext";
 import { useStatusViewModel } from "./useStatusViewModel";
 
 export function useDashboardViewModel() {
-  const stats = useStatsViewModel();
+  const stats = useTelemetry();
   const status = useStatusViewModel();
   const routes = useRoutesViewModel();
+  const ratePoints = requestRatePoints(stats.series);
 
   return {
     stats,
@@ -14,5 +15,6 @@ export function useDashboardViewModel() {
     routes,
     rate: requestsPerSecond(stats.series),
     rateSeries: requestRateSeries(stats.series),
+    ratePoints,
   };
 }

@@ -1,4 +1,6 @@
 import type { ApplyStatusDto } from "../bindings/ApplyStatusDto";
+import { Icon } from "./Icon";
+import { LiveBadge } from "./LiveBadge";
 
 type Props = {
   status: ApplyStatusDto | null;
@@ -26,12 +28,14 @@ export function ApplyBanner({ status, stale, sourceError, live }: Props) {
     text = `Submitted ${status.hash.slice(0, 8)} — awaiting agent confirmation`;
   }
 
+  const icon = tone === "ok" ? "shield" : tone === "error" ? "alert" : "clock";
+
   return (
-    <div className={`banner banner-${tone}`}>
-      <span className="dot" />
-      <span className="banner-text">{text}</span>
+    <div className={`notice notice-${tone}`} role="status">
+      <span className="notice-icon"><Icon name={icon} size={17} /></span>
+      <span className="notice-text">{text}</span>
       {stale && <span className="badge badge-warn">stale</span>}
-      <span className={`badge ${live ? "badge-ok" : "badge-warn"}`}>{live ? "live" : "polling"}</span>
+      <LiveBadge live={live} size="sm" />
     </div>
   );
 }
