@@ -9,9 +9,9 @@ import { useHealthViewModel } from "./viewmodels/useHealthViewModel";
 type Tab = "dashboard" | "routes" | "config";
 
 const tabs: { id: Tab; label: string }[] = [
-  { id: "dashboard", label: "Dashboard" },
-  { id: "routes", label: "Routes" },
-  { id: "config", label: "Config" },
+  { id: "dashboard", label: "Overview" },
+  { id: "routes", label: "Traffic routes" },
+  { id: "config", label: "Configuration" },
 ];
 
 export function App() {
@@ -33,8 +33,12 @@ export function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">n</span> nginz
+        <div className="brand-block">
+          <div className="brand">
+            <span className="brand-mark">n</span>
+            <span>nginz</span>
+          </div>
+          <span className="brand-caption">edge control plane</span>
         </div>
         <nav className="tabs">
           {tabs.map((item) => (
@@ -48,11 +52,16 @@ export function App() {
           ))}
         </nav>
         <div className="topbar-right">
-          <span className="muted mono">
-            {health ? `v${health.version} · ${health.source}` : "connecting…"}
+          <div className="connection-status">
+            <span className="status-pulse" />
+            <span>{health ? "System operational" : "Connecting…"}</span>
+          </div>
+          <span className="version-label">
+            {health ? `v${health.version} · ${health.source}` : "—"}
           </span>
           <button className="button" onClick={() => void reconcile()} disabled={busy}>
-            {busy ? "Syncing…" : "Reconcile"}
+            <span className="button-icon">↻</span>
+            {busy ? "Syncing…" : "Sync now"}
           </button>
         </div>
       </header>
