@@ -19,7 +19,7 @@ hostname is served.
         │ socket                   ▼                             │ :80 :443
         │                  ┌──────────────┐                      ▼
         └──────────────────│  React admin │                 upstreams on
-          (never directly) │   console    │                 nginz-net
+           (never directly) │   console    │             synapse-bridge
                            └──────────────┘
 ```
 
@@ -31,7 +31,7 @@ hostname is served.
 | `nginz-control` | `localhost/nginz-control`  | 8090                 | Rust API, reconciler, stats, serves the SPA |
 
 Both run as **uid/gid 10001**, share the `nginz-config` volume and the
-`nginz-net` bridge network, and never run as root. The admin console is
+`synapse-bridge` bridge network, and never run as root. The admin console is
 password-protected and reachable through nginx on the names in
 `NGINZ_ADDRESSES`, plus a loopback-only direct listener as a fallback.
 
@@ -48,7 +48,7 @@ password-protected and reachable through nginx on the names in
 | `nginz.self`     | no       | `true`                | Marks nginz's own containers so they are never routed.   |
 
 ```sh
-podman run -d --name whoami --network nginz-net \
+podman run -d --name whoami --network synapse-bridge \
   --label nginz.enable=true \
   --label nginz.host=whoami.example.com \
   --label nginz.port=80 \
@@ -257,7 +257,7 @@ On older releases, use `deploy/run.sh`, which passes the equivalent
 
 Routes proxy to `http://<container-name>:<port>`, never to an IP. Name
 resolution comes from Podman's aardvark-dns, which only works on a
-user-defined network — that is why everything shares `nginz-net` rather than
+user-defined network — that is why everything shares `synapse-bridge` rather than
 using the default bridge or host networking.
 
 ## Configuration

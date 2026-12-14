@@ -61,7 +61,10 @@ if (( build )); then
   podman build -t localhost/nginz-control:latest -f "$repo/control/Dockerfile" "$repo"
 fi
 
-podman network exists nginz-net || podman network create nginz-net
+podman network exists synapse-bridge || {
+  echo "error: Podman network synapse-bridge does not exist." >&2
+  exit 1
+}
 podman volume exists nginz-config || podman volume create nginz-config
 
 for name in nginz-control nginz-nginx; do
@@ -70,7 +73,7 @@ done
 
 echo "==> starting nginz-nginx"
 podman run -d --name nginz-nginx \
-  --network nginz-net \
+  --network synapse-bridge \
   --userns=keep-id:uid=10001,gid=10001 \
   -p "$bind_ip:$http_port:8080" \
   -p "$bind_ip:$https_port:8443" \
@@ -89,7 +92,7 @@ fi
 
 echo "==> starting nginz-control"
 podman run -d --name nginz-control \
-  --network nginz-net \
+  --network synapse-bridge \
   --userns=keep-id:uid=10001,gid=10001 \
   -p "$console_bind:$console_port:8090" \
   -v nginz-config:/config:U,z \

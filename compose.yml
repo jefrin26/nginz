@@ -9,9 +9,9 @@
 name: nginz
 
 networks:
-  nginz-net:
-    name: nginz-net
-    driver: bridge
+  synapse-bridge:
+    name: synapse-bridge
+    external: true
 
 volumes:
   nginz-config:
@@ -26,7 +26,7 @@ services:
     container_name: nginz-nginx
     restart: unless-stopped
     networks:
-      - nginz-net
+      - synapse-bridge
     # Podman: host user maps to 10001 inside, which is the uid both images run
     # as. Required so the read-only certs bind mount is readable.
     userns_mode: "keep-id:uid=10001,gid=10001"
@@ -47,7 +47,7 @@ services:
     container_name: nginz-control
     restart: unless-stopped
     networks:
-      - nginz-net
+      - synapse-bridge
     userns_mode: "keep-id:uid=10001,gid=10001"
     depends_on:
       - nginx
