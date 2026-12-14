@@ -68,7 +68,7 @@ services:
       - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTP_PORT:-80}:8080"
       - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTPS_PORT:-443}:8443"
     volumes:
-      - nginz-config:/config:U,z
+      - nginz-config:/config
       - "${NGINZ_CERTS_DIR:-./certs}:/etc/nginx/certs:ro,z"
     labels:
       nginz.self: "true"
@@ -103,8 +103,8 @@ services:
       - "${NGINZ_CONSOLE_BIND:-127.0.0.1}:${NGINZ_CONSOLE_PORT:-8090}:8090"
     volumes:
       # Freshly built UI from web-build; overrides the image's baked fallback.
-      - nginz-web:/app/web:ro,z
-      - nginz-config:/config:U,z
+      - nginz-web:/app/web:ro
+      - nginz-config:/config
       # Rootless Podman API of the user running compose.
       - "${NGINZ_PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock"
     labels:
