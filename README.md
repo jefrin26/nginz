@@ -126,12 +126,13 @@ candidate it: backs up `active/`, copies the candidate in, runs `nginx -t`,
 reloads on success, restores the backup on failure, and always writes a status
 line. A config that never validates never reaches the running server.
 
-**3. nginx ↔ template** — `templates/server.conf.j2`, one block per virtual
-host (routes sharing a host become locations of the same server), rendered
-with `minijinja` in strict-undefined mode. It is a normal nginx config
-with variables, not a config DSL. Every value interpolated into it has already
-passed validation in `nginz-domain` (hosts, paths, slugs, container names),
-because nginx config is text and unvalidated text is config injection.
+**3. nginx ↔ template** — `templates/server.conf.j2`, one block per
+`(public port, host)` virtual host (routes sharing both become locations of
+the same server), rendered with `minijinja` in strict-undefined mode. It is a
+normal nginx config with variables, not a config DSL. Every value interpolated
+into it has already passed validation in `nginz-domain` (hosts, paths, slugs,
+container names), because nginx config is text and unvalidated text is config
+injection.
 
 ## Correctness and failure behaviour
 
@@ -205,7 +206,8 @@ deployment answers to. It does two things:
 1. nginx serves the password-protected admin console (and its API) on those
    names, so the console is reachable without a second port.
 2. Container routes whose `nginz.host` label falls outside the list are
-   rejected with a `host_not_allowed` issue instead of being rendered.
+   rejected with a `host_not_allowed` issue instead of being rendered. The
+   port is selected by each route's `nginz.port` label.
 
 Pick one shape:
 
@@ -217,11 +219,12 @@ NGINZ_ADDRESSES=                              # no filter, console on :8090 only
 ```
 
 A wildcard matches subdomains only: `*.example.com` covers `app.example.com`
-but not `example.com`. nginx allows one server block per name, so when a route
-already uses a console name, the console's `/` location is merged into that
-route's server block (this is the normal case for IP-only deployments). If the
-route already serves `/`, the console cannot share the name and is skipped with
-a `console_host_conflict` issue; the direct listener still works. An exact
+but not `example.com`. nginx allows one server block per `(port, name)`, so a
+route on `10.0.0.7:37002` does not conflict with the console on the normal
+HTTP port. When a route already uses a console name and port, the console's
+`/` location is merged into that route's server block. If that route already
+serves `/`, the console cannot share the pair and is skipped with a
+`console_host_conflict` issue; the direct listener still works. An exact
 console name coexists with a route wildcard (and vice versa), because nginx
 prefers the exact name and keeps both blocks. Set `NGINZ_CONSOLE_TLS=true` and
 `NGINZ_CONSOLE_CERT=<name>` to terminate TLS for standalone console vhosts with
@@ -272,10 +275,12 @@ Compose expresses the same mapping with
 
 ### How requests reach a container
 
-Routes proxy to `http://<container-name>:<port>`, never to an IP. Name
-resolution comes from Podman's aardvark-dns, which only works on a
-user-defined network — that is why everything shares `synapse-bridge` rather than
-using the default bridge or host networking.
+Routes listen publicly on `host:nginz.port` and proxy to
+`http://<container-name>:<nginz.upstream_port>`, never to an IP. If
+`nginz.upstream_port` is omitted, it equals `nginz.port`. Name resolution comes
+from Podman's aardvark-dns, which only works on a user-defined network — that
+is why everything shares `synapse-bridge` rather than using the default bridge
+or host networking.
 
 ## Configuration
 
@@ -302,8 +307,10 @@ using the default bridge or host networking.
 nginx agent, which makes it usable without Podman or nginx.
 
 Compose also reads `NGINZ_BIND_IP`, `NGINZ_HTTP_PORT`,
-`NGINZ_HTTPS_PORT`, `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT`,
-`NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
+`NGINZ_HTTPS_PORT`, `NGINZ_EDGE_PORT_RANGE`, `NGINZ_CONSOLE_BIND`,
+`NGINZ_CONSOLE_PORT`, `NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`;
+`.env.example` documents each one. Custom route ports must fall inside
+`NGINZ_EDGE_PORT_RANGE` so the nginx container can receive them.
 
 ## Local development
 
