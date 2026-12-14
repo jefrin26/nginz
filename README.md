@@ -42,9 +42,10 @@ password-protected and reachable through nginx on the names in
 | ---------------- | -------- | --------------------- | -------------------------------------------------------- |
 | `nginz.enable`   | yes      | `true`                | Opt in. Absent/false = ignored.                          |
 | `nginz.host`     | yes      | `app.example.com`     | Lowercase DNS name or IP; a single leading `*.` is allowed. |
-| `nginz.port`     | yes      | `3000`                | Port the container listens on.                           |
+| `nginz.port`     | no       | `37002`               | Public nginx port; omitted = the normal HTTP listener.   |
+| `nginz.upstream_port` | no   | `3000`                | Backend port; defaults to `nginz.port`.                  |
 | `nginz.path`     | no       | `/api`                | Location prefix. Default `/`.                            |
-| `nginz.tls`      | no       | `true`                | Adds a 80→443 redirect and a TLS server block.           |
+| `nginz.tls`      | no       | `true`                | Enables TLS on the selected public port.                 |
 | `nginz.cert`     | with TLS | `wildcard`            | Reads `/etc/nginx/certs/<cert>.crt` and `.key`.          |
 | `nginz.self`     | no       | `true`                | Marks nginz's own containers so they are never routed.   |
 
@@ -52,8 +53,25 @@ password-protected and reachable through nginx on the names in
 podman run -d --name whoami --network synapse-bridge \
   --label nginz.enable=true \
   --label nginz.host=whoami.example.com \
-  --label nginz.port=80 \
+  --label nginz.port=37002 \
   traefik/whoami
+```
+
+This serves the container at `http://whoami.example.com:37002/`. For an IP
+address, the port is the route identifier:
+
+```text
+http://10.0.0.7:37002/  ->  container:37002
+```
+
+The nginx container must publish the requested public port. Compose publishes
+`37000-37999` by default; change `NGINZ_EDGE_PORT_RANGE` in `.env` if your
+labels use another range. If the application listens on a different internal
+port, add `nginz.upstream_port`:
+
+```yaml
+nginz.port: "37002"
+nginz.upstream_port: "8080"
 ```
 
 Labels are immutable in the same sense as Traefik: `podman container update`

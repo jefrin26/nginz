@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 pub const LABEL_ENABLE: &str = "nginz.enable";
 pub const LABEL_HOST: &str = "nginz.host";
 pub const LABEL_PORT: &str = "nginz.port";
+pub const LABEL_UPSTREAM_PORT: &str = "nginz.upstream_port";
 pub const LABEL_PATH: &str = "nginz.path";
 pub const LABEL_TLS: &str = "nginz.tls";
 pub const LABEL_CERT: &str = "nginz.cert";
@@ -36,7 +37,10 @@ pub struct Route {
     pub id: String,
     pub container: String,
     pub host: String,
+    /// Public port clients connect to. `80` is the normal HTTP listener.
     pub port: u16,
+    /// Port the container listens on. Defaults to the public port.
+    pub upstream_port: u16,
     pub path: String,
     pub tls: bool,
     pub cert: Option<String>,
@@ -74,22 +78,27 @@ pub struct Location {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualHost {
     pub host: String,
+    /// Public port this server block listens on.
+    pub port: u16,
     pub tls: bool,
     pub cert: Option<String>,
     pub locations: Vec<Location>,
 }
 
-/// Group validated routes into virtual hosts. Routes are expected to be
-/// sorted (as [`build_discovery`] returns them); locations keep that order.
-/// A host is TLS if *any* of its routes asked for TLS, so a host never ends up
+/// Group validated routes into virtual hosts keyed by `(public port, host)`.
+/// The same name can be served on several ports — `10.0.0.7:37002` and
+/// `10.0.0.7:37003` are different nginx server blocks — so grouping by host
+/// alone would silently drop routes. Locations keep their input order. A
+/// host:port is TLS if any of its routes asked for TLS, so it never ends up
 /// half-redirecting and half-serving plain HTTP.
 pub fn group_routes(routes: &[Route]) -> Vec<VirtualHost> {
-    let mut hosts: BTreeMap<String, VirtualHost> = BTreeMap::new();
+    let mut hosts: BTreeMap<(u16, String), VirtualHost> = BTreeMap::new();
     for route in routes {
         let host = hosts
-            .entry(route.host.clone())
+            .entry((route.port, route.host.clone()))
             .or_insert_with(|| VirtualHost {
                 host: route.host.clone(),
+                port: route.port,
                 tls: false,
                 cert: None,
                 locations: Vec::new(),
@@ -254,6 +263,20 @@ fn truthy(value: Option<&String>) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_port(value: &str, label: &str) -> Result<u16, ValidationError> {
+    let port: u16 = value
+        .trim()
+        .parse()
+        .map_err(|_| err("invalid_port", format!("'{value}' is not a port number")))?;
+    if port == 0 {
+        return Err(err(
+            "invalid_port",
+            format!("{label} must be between 1 and 65535"),
+        ));
+    }
+    Ok(port)
+}
+
 /// Turn one container into a route, or explain why it can't be routed.
 ///
 /// `Ok(None)` means the container did not opt in (`nginz.enable` absent/false)
@@ -278,20 +301,17 @@ pub fn parse_route(container: &ContainerInfo) -> Result<Option<Route>, Issue> {
         .ok_or_else(|| issue("missing_host", format!("{} is required", LABEL_HOST)))?;
     validate_host(&host).map_err(|e| issue(e.code, e.message))?;
 
-    let port_raw = container
-        .labels
-        .get(LABEL_PORT)
-        .ok_or_else(|| issue("missing_port", format!("{} is required", LABEL_PORT)))?;
-    let port: u16 = port_raw
-        .trim()
-        .parse()
-        .map_err(|_| issue("invalid_port", format!("'{port_raw}' is not a port number")))?;
-    if port == 0 {
-        return Err(issue(
-            "invalid_port",
-            "port must be between 1 and 65535".into(),
-        ));
-    }
+    // `nginz.port` is the public port clients connect to. Leaving it out means
+    // the ordinary HTTP listener; the backend port defaults to the same value
+    // and can be overridden with `nginz.upstream_port`.
+    let port = match container.labels.get(LABEL_PORT) {
+        Some(raw) => parse_port(raw, LABEL_PORT).map_err(|e| issue(e.code, e.message))?,
+        None => 80,
+    };
+    let upstream_port = match container.labels.get(LABEL_UPSTREAM_PORT) {
+        Some(raw) => parse_port(raw, LABEL_UPSTREAM_PORT).map_err(|e| issue(e.code, e.message))?,
+        None => port,
+    };
 
     let path = container
         .labels
@@ -323,10 +343,11 @@ pub fn parse_route(container: &ContainerInfo) -> Result<Option<Route>, Issue> {
         container: container.name.clone(),
         host,
         port,
+        upstream_port,
         path,
         tls,
         cert,
-        upstream: format!("{}:{}", container.name, port),
+        upstream: format!("{}:{}", container.name, upstream_port),
     }))
 }
 
@@ -396,33 +417,45 @@ impl Addresses {
     }
 }
 
+/// A specific virtual host the admin console is merged into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleTarget {
+    pub host: String,
+    pub port: u16,
+}
+
 /// Where the admin console should be rendered, decided against the routes
 /// that already exist.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsolePlacement {
-    /// Names rendered as their own console server block.
+    /// Names rendered as their own console server block on the console port.
     pub standalone: Vec<String>,
-    /// Names that already belong to a routed virtual host. The console's `/`
-    /// location is merged into that host instead of creating a duplicate
-    /// `server_name`, which nginx would otherwise ignore.
-    pub merged: Vec<String>,
+    /// Host:port pairs that already belong to a routed virtual host. The
+    /// console's `/` location is merged into that host instead of creating a
+    /// duplicate `server_name`/`listen` pair, which nginx would ignore.
+    pub merged: Vec<ConsoleTarget>,
     pub issues: Vec<Issue>,
 }
 
 /// Decide which address patterns the console may use. nginx keeps exactly one
-/// server block per (address, name); two blocks for the same name mean one is
-/// dropped with a warning. So a console name that a route already uses is
-/// either merged into that route's server block or, when the route owns `/`,
-/// reported and left off the edge (the direct console port still works).
-pub fn console_hosts(routes: &[Route], addresses: &Addresses) -> ConsolePlacement {
+/// server block per `(listen port, server name)`; two blocks for the same pair
+/// mean one is dropped with a warning. Routes on other ports do not conflict:
+/// `10.0.0.7:37002` can coexist with a console on `10.0.0.7:80`.
+pub fn console_hosts(
+    routes: &[Route],
+    addresses: &Addresses,
+    console_port: u16,
+) -> ConsolePlacement {
     let mut placement = ConsolePlacement::default();
 
     for pattern in addresses.patterns() {
-        let exact_route = routes.iter().find(|route| route.host == *pattern);
+        let exact_route = routes
+            .iter()
+            .find(|route| route.host == *pattern && route.port == console_port);
         let Some(exact_route) = exact_route else {
-            // No route owns this name. An exact console name coexists with a
-            // route wildcard (and vice versa): nginx prefers the exact name,
-            // so neither block is discarded.
+            // No route owns this name on the console's port. An exact console
+            // name coexists with a route wildcard (and vice versa): nginx
+            // prefers the exact name, so neither block is discarded.
             placement.standalone.push(pattern.clone());
             continue;
         };
@@ -432,11 +465,14 @@ pub fn console_hosts(routes: &[Route], addresses: &Addresses) -> ConsolePlacemen
                 container: "nginz-control".to_string(),
                 code: "console_host_conflict".to_string(),
                 message: format!(
-                    "console vhost skipped for '{pattern}': a routed container already serves /"
+                    "console vhost skipped for '{pattern}:{console_port}': a routed container already serves /"
                 ),
             });
         } else {
-            placement.merged.push(pattern.clone());
+            placement.merged.push(ConsoleTarget {
+                host: pattern.clone(),
+                port: console_port,
+            });
         }
     }
 
@@ -478,12 +514,14 @@ pub fn build_discovery_with(containers: Vec<ContainerInfo>, addresses: &Addresse
         }
     }
 
-    routes.sort_by(|a, b| (&a.host, &a.path, &a.id).cmp(&(&b.host, &b.path, &b.id)));
+    routes.sort_by(|a, b| {
+        (&a.port, &a.host, &a.path, &a.id).cmp(&(&b.port, &b.host, &b.path, &b.id))
+    });
 
-    let mut claimed: HashSet<(String, String)> = HashSet::new();
+    let mut claimed: HashSet<(u16, String, String)> = HashSet::new();
     let mut unique = Vec::with_capacity(routes.len());
     for route in routes {
-        let key = (route.host.clone(), route.path.clone());
+        let key = (route.port, route.host.clone(), route.path.clone());
         if claimed.insert(key) {
             unique.push(route);
         } else {
@@ -491,23 +529,24 @@ pub fn build_discovery_with(containers: Vec<ContainerInfo>, addresses: &Addresse
                 container: route.container.clone(),
                 code: "duplicate_route".to_string(),
                 message: format!(
-                    "another service already claims {} {}",
-                    route.host, route.path
+                    "another service already claims {}:{} {}",
+                    route.host, route.port, route.path
                 ),
             });
         }
     }
 
-    // A host can only present one certificate, so reject a second, different
-    // one instead of silently rendering whichever route sorted first.
-    let mut cert_by_host: BTreeMap<String, String> = BTreeMap::new();
+    // A host:port can only present one certificate, so reject a second,
+    // different one instead of silently rendering whichever route sorted first.
+    let mut cert_by_host: BTreeMap<(u16, String), String> = BTreeMap::new();
     let mut consistent = Vec::with_capacity(unique.len());
     for route in unique {
         if route.tls {
             let cert = route.cert.clone().unwrap_or_default();
-            match cert_by_host.get(&route.host) {
+            let key = (route.port, route.host.clone());
+            match cert_by_host.get(&key) {
                 None => {
-                    cert_by_host.insert(route.host.clone(), cert);
+                    cert_by_host.insert(key, cert);
                 }
                 Some(existing) if *existing == cert => {}
                 Some(existing) => {
@@ -515,8 +554,8 @@ pub fn build_discovery_with(containers: Vec<ContainerInfo>, addresses: &Addresse
                         container: route.container.clone(),
                         code: "cert_conflict".to_string(),
                         message: format!(
-                            "{} already serves {} with certificate '{existing}'",
-                            route.host, route.path
+                            "{}:{} already serves {} with certificate '{existing}'",
+                            route.host, route.port, route.path
                         ),
                     });
                     continue;
@@ -566,6 +605,38 @@ mod tests {
     }
 
     #[test]
+    fn public_port_is_independent_of_upstream_port() {
+        let c = container(
+            "dev-default",
+            &[
+                (LABEL_ENABLE, "true"),
+                (LABEL_HOST, "10.0.0.7"),
+                (LABEL_PORT, "37002"),
+            ],
+        );
+        let route = parse_route(&c).unwrap().unwrap();
+        assert_eq!(route.port, 37002);
+        assert_eq!(route.upstream_port, 37002);
+        assert_eq!(route.upstream, "dev-default:37002");
+    }
+
+    #[test]
+    fn upstream_port_can_be_overridden() {
+        let c = container(
+            "api",
+            &[
+                (LABEL_ENABLE, "true"),
+                (LABEL_HOST, "api.example.com"),
+                (LABEL_PORT, "8443"),
+                (LABEL_UPSTREAM_PORT, "8080"),
+            ],
+        );
+        let route = parse_route(&c).unwrap().unwrap();
+        assert_eq!(route.port, 8443);
+        assert_eq!(route.upstream, "api:8080");
+    }
+
+    #[test]
     fn ignores_unlabelled_containers() {
         let c = container("postgres", &[("app", "db")]);
         assert!(parse_route(&c).unwrap().is_none());
@@ -608,15 +679,27 @@ mod tests {
     }
 
     fn route_for(container: &str, path: &str, tls: bool, cert: Option<&str>) -> Route {
+        route_on(container, 80, 80, path, tls, cert)
+    }
+
+    fn route_on(
+        container: &str,
+        port: u16,
+        upstream_port: u16,
+        path: &str,
+        tls: bool,
+        cert: Option<&str>,
+    ) -> Route {
         Route {
             id: container.to_string(),
             container: container.to_string(),
             host: "x.example.com".to_string(),
-            port: 80,
+            port,
+            upstream_port,
             path: path.to_string(),
             tls,
             cert: cert.map(str::to_string),
-            upstream: format!("{container}:80"),
+            upstream: format!("{container}:{upstream_port}"),
         }
     }
 
@@ -630,6 +713,16 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].locations.len(), 2);
         assert_eq!(hosts[0].locations[1].upstream, "b:80");
+    }
+
+    #[test]
+    fn same_host_on_different_ports_stays_separate() {
+        let a = route_on("a", 37002, 37002, "/", false, None);
+        let b = route_on("b", 37003, 37003, "/", false, None);
+        let hosts = group_routes(&[a, b]);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].port, 37002);
+        assert_eq!(hosts[1].port, 37003);
     }
 
     #[test]
@@ -756,7 +849,7 @@ mod tests {
         let addresses = Addresses::parse("nginx.example.com,*.example.com").unwrap();
         let mut route = route_for("admin", "/", false, None);
         route.host = "nginx.example.com".to_string();
-        let placement = console_hosts(&[route], &addresses);
+        let placement = console_hosts(&[route], &addresses, 80);
         assert_eq!(placement.standalone, ["*.example.com".to_string()]);
         assert!(placement.merged.is_empty());
         assert_eq!(placement.issues[0].code, "console_host_conflict");
@@ -767,9 +860,25 @@ mod tests {
         let addresses = Addresses::parse("192.0.2.10").unwrap();
         let mut route = route_for("app", "/app", false, None);
         route.host = "192.0.2.10".to_string();
-        let placement = console_hosts(&[route], &addresses);
+        let placement = console_hosts(&[route], &addresses, 80);
         assert!(placement.standalone.is_empty());
-        assert_eq!(placement.merged, ["192.0.2.10".to_string()]);
+        assert_eq!(
+            placement.merged,
+            [ConsoleTarget {
+                host: "192.0.2.10".to_string(),
+                port: 80,
+            }]
+        );
+        assert!(placement.issues.is_empty());
+    }
+
+    #[test]
+    fn console_coexists_with_routes_on_other_ports() {
+        let addresses = Addresses::parse("10.0.0.7").unwrap();
+        let routes = vec![route_on("app", 37002, 37002, "/", false, None)];
+        let placement = console_hosts(&routes, &addresses, 80);
+        assert_eq!(placement.standalone, ["10.0.0.7".to_string()]);
+        assert!(placement.merged.is_empty());
         assert!(placement.issues.is_empty());
     }
 
@@ -777,7 +886,7 @@ mod tests {
     fn console_wildcard_does_not_shadow_exact_routes() {
         let addresses = Addresses::parse("*.example.com").unwrap();
         let routes = vec![route_for("whoami", "/", false, None)];
-        let placement = console_hosts(&routes, &addresses);
+        let placement = console_hosts(&routes, &addresses, 80);
         assert_eq!(placement.standalone, ["*.example.com".to_string()]);
         assert!(placement.issues.is_empty());
     }
@@ -787,7 +896,7 @@ mod tests {
         let addresses = Addresses::parse("admin.example.com").unwrap();
         let mut route = route_for("whoami", "/", false, None);
         route.host = "*.example.com".to_string();
-        let placement = console_hosts(&[route], &addresses);
+        let placement = console_hosts(&[route], &addresses, 80);
         assert_eq!(
             placement.standalone,
             ["admin.example.com".to_string()],

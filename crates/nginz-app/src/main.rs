@@ -269,7 +269,7 @@ async fn reconcile_once(
     // The console vhost is deployment configuration, not a labelled route, so
     // it never shows up in the route list. A name a route already owns is
     // either merged into that route's server block or reported as unusable.
-    let placement = console_hosts(&discovery.routes, &edge.addresses);
+    let placement = console_hosts(&discovery.routes, &edge.addresses, 80);
     if !placement.issues.is_empty() {
         discovery.issues.extend(placement.issues);
         discovery
@@ -281,6 +281,7 @@ async fn reconcile_once(
     } else {
         Some(ConsoleVhost {
             names: placement.standalone,
+            port: 80,
             merged: placement.merged,
             tls: edge.console_tls,
             cert: edge.console_cert.clone(),

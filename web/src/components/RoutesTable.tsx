@@ -26,7 +26,9 @@ export function RoutesTable({ routes }: { routes: RouteDto[] }) {
         <tbody>
           {routes.map((route) => (
             <tr key={route.id}>
-              <td className="mono strong">{route.host}</td>
+              <td className="mono strong">
+                {route.host}{route.port !== 80 ? `:${route.port}` : ""}
+              </td>
               <td className="mono muted">{route.path}</td>
               <td className="mono">{route.upstream}</td>
               <td>

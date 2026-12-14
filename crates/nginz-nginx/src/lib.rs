@@ -10,7 +10,7 @@
 
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
-use nginz_domain::{group_routes, Location, Route};
+use nginz_domain::{group_routes, ConsoleTarget, Location, Route};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -28,9 +28,11 @@ const CONSOLE_TEMPLATE: &str = include_str!("../../../templates/console.conf.j2"
 pub struct ConsoleVhost {
     /// Names that get their own console server block.
     pub names: Vec<String>,
-    /// Names whose server block already exists (a route on the same name);
-    /// the console's `/` location is added to that host instead.
-    pub merged: Vec<String>,
+    /// Public port the console listens on (`NGINZ_HTTP_PORT`/`NGINZ_HTTPS_PORT`).
+    pub port: u16,
+    /// Host:port pairs whose server block already exists (a route on the same
+    /// name and port); the console's `/` location is added there instead.
+    pub merged: Vec<ConsoleTarget>,
     pub tls: bool,
     pub cert: Option<String>,
     pub upstream: String,
@@ -54,9 +56,25 @@ pub fn sha256_hex(input: &str) -> String {
         .collect()
 }
 
+/// Translate a public port into the port nginx listens on inside the
+/// container. The ordinary HTTP/HTTPS listeners stay on 8080/8443; custom
+/// ports are published to the container unchanged so nginx can tell them
+/// apart. A default TLS vhost keeps the HTTP->HTTPS redirect on 8080.
+fn listen_for(public_port: u16, tls: bool) -> (u16, Option<u16>) {
+    if public_port == 443 {
+        (8443, if tls { Some(8080) } else { None })
+    } else if tls && public_port == 80 {
+        (8443, Some(8080))
+    } else if !tls && public_port == 80 {
+        (8080, None)
+    } else {
+        (public_port, None)
+    }
+}
+
 /// Render all routes (and optionally the admin console) into one
 /// self-contained config fragment. One file keeps the swap atomic; routes
-/// sharing a host form a genuine virtual host.
+/// sharing a `(port, host)` pair form a genuine virtual host.
 pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String, RenderError> {
     let mut env = Environment::new();
     // A missing/typo'd variable must abort the render, never emit `server_name ;`
@@ -66,12 +84,25 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
 
     #[derive(serde::Serialize)]
     struct Ctx<'a> {
-        hosts: &'a [nginz_domain::VirtualHost],
+        hosts: &'a [RenderHost<'a>],
+    }
+
+    #[derive(serde::Serialize)]
+    struct RenderHost<'a> {
+        host: &'a str,
+        port: u16,
+        listen: u16,
+        redirect: Option<u16>,
+        tls: bool,
+        cert: Option<&'a str>,
+        locations: &'a [Location],
     }
 
     #[derive(serde::Serialize)]
     struct ConsoleCtx<'a> {
         names: &'a [String],
+        listen: u16,
+        redirect: Option<u16>,
         tls: bool,
         cert: Option<&'a str>,
         upstream: &'a str,
@@ -79,11 +110,14 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
 
     let mut hosts = group_routes(routes);
 
-    // Merge the console into hosts that a route already owns, so nginx sees
-    // one server block instead of two with the same `server_name`.
+    // Merge the console into hosts that a route already owns on the console's
+    // port, so nginx sees one server block instead of two with the same pair.
     if let Some(console) = console {
         for host in &mut hosts {
-            if console.merged.iter().any(|name| name == &host.host)
+            if console
+                .merged
+                .iter()
+                .any(|target| target.host == host.host && target.port == host.port)
                 && !host.locations.iter().any(|location| location.path == "/")
             {
                 host.locations.push(Location {
@@ -94,6 +128,22 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
             }
         }
     }
+
+    let rendered_hosts: Vec<RenderHost<'_>> = hosts
+        .iter()
+        .map(|host| {
+            let (listen, redirect) = listen_for(host.port, host.tls);
+            RenderHost {
+                host: &host.host,
+                port: host.port,
+                listen,
+                redirect,
+                tls: host.tls,
+                cert: host.cert.as_deref(),
+                locations: &host.locations,
+            }
+        })
+        .collect();
 
     let mut out = String::new();
     out.push_str("# nginz generated configuration - do not edit by hand\n");
@@ -109,7 +159,12 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
         if !console.merged.is_empty() {
             out.push_str(&format!(
                 "# admin console merged into: {}\n",
-                console.merged.join(", ")
+                console
+                    .merged
+                    .iter()
+                    .map(|target| format!("{}:{}", target.host, target.port))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
     }
@@ -117,8 +172,11 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
 
     if let Some(console) = console {
         if !console.names.is_empty() {
+            let (listen, redirect) = listen_for(console.port, console.tls);
             let ctx = ConsoleCtx {
                 names: &console.names,
+                listen,
+                redirect,
                 tls: console.tls,
                 cert: console.cert.as_deref(),
                 upstream: &console.upstream,
@@ -126,10 +184,9 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
             out.push_str(&env.get_template("console")?.render(Serde(ctx))?);
         }
     }
-    out.push_str(
-        &env.get_template("server")?
-            .render(Serde(Ctx { hosts: &hosts }))?,
-    );
+    out.push_str(&env.get_template("server")?.render(Serde(Ctx {
+        hosts: &rendered_hosts,
+    }))?);
     Ok(out)
 }
 
@@ -253,7 +310,8 @@ mod tests {
             id: "api".into(),
             container: "api".into(),
             host: "api.example.com".into(),
-            port: 8080,
+            port: 80,
+            upstream_port: 8080,
             path: "/".into(),
             tls: false,
             cert: None,
@@ -267,6 +325,17 @@ mod tests {
         assert!(config.contains("server_name api.example.com;"));
         assert!(config.contains("proxy_pass http://api:8080;"));
         assert!(config.contains("listen 8080;"));
+    }
+
+    #[test]
+    fn custom_public_port_is_listened_on_directly() {
+        let mut custom = route();
+        custom.host = "10.0.0.7".into();
+        custom.port = 37002;
+        let config = render(&[custom], None).unwrap();
+        assert!(config.contains("listen 37002;"));
+        assert!(config.contains("server_name 10.0.0.7;"));
+        assert!(config.contains("proxy_pass http://api:8080;"));
     }
 
     #[test]
@@ -298,6 +367,7 @@ mod tests {
     fn renders_console_vhost() {
         let console = ConsoleVhost {
             names: vec!["*.example.com".into(), "192.168.1.10".into()],
+            port: 80,
             merged: vec![],
             tls: false,
             cert: None,
@@ -314,6 +384,7 @@ mod tests {
     fn console_vhost_can_terminate_tls() {
         let console = ConsoleVhost {
             names: vec!["nginz.example.com".into()],
+            port: 80,
             merged: vec![],
             tls: true,
             cert: Some("wildcard".into()),
@@ -331,7 +402,11 @@ mod tests {
         api.path = "/v1".into();
         let console = ConsoleVhost {
             names: vec![],
-            merged: vec!["api.example.com".into()],
+            port: 80,
+            merged: vec![ConsoleTarget {
+                host: "api.example.com".into(),
+                port: 80,
+            }],
             tls: false,
             cert: None,
             upstream: "nginz-control:8090".into(),
