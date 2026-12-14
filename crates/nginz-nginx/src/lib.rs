@@ -16,10 +16,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Compiled from `templates/server.conf.j2` at build time so the control
+/// Compiled from `templates/dispatch.conf.j2` at build time so the control
 /// binary is self-contained.
-const TEMPLATE: &str = include_str!("../../../templates/server.conf.j2");
-const CONSOLE_TEMPLATE: &str = include_str!("../../../templates/console.conf.j2");
+const TEMPLATE: &str = include_str!("../../../templates/dispatch.conf.j2");
 
 /// The admin console, served by nginx on the deployment's addresses. This is
 /// not a label-derived route: it is deployment configuration, so it never
@@ -56,20 +55,26 @@ pub fn sha256_hex(input: &str) -> String {
         .collect()
 }
 
-/// Translate a public port into the port nginx listens on inside the
-/// container. The ordinary HTTP/HTTPS listeners stay on 8080/8443; custom
-/// ports are published to the container unchanged so nginx can tell them
-/// apart. A default TLS vhost keeps the HTTP->HTTPS redirect on 8080.
-fn listen_for(public_port: u16, tls: bool) -> (u16, Option<u16>) {
-    if public_port == 443 {
-        (8443, if tls { Some(8080) } else { None })
-    } else if tls && public_port == 80 {
-        (8443, Some(8080))
-    } else if !tls && public_port == 80 {
-        (8080, None)
-    } else {
-        (public_port, None)
-    }
+fn regex_escape(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|ch| {
+            if matches!(
+                ch,
+                '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            ) {
+                vec!['\\', ch]
+            } else {
+                vec![ch]
+            }
+        })
+        .collect()
+}
+
+fn host_pattern(host: &str) -> String {
+    host.strip_prefix("*.")
+        .map(|suffix| format!(r"[^|]+\.{}", regex_escape(suffix)))
+        .unwrap_or_else(|| regex_escape(host))
 }
 
 /// Render all routes (and optionally the admin console) into one
@@ -79,33 +84,19 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
     let mut env = Environment::new();
     // A missing/typo'd variable must abort the render, never emit `server_name ;`
     env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.add_template("server", TEMPLATE)?;
-    env.add_template("console", CONSOLE_TEMPLATE)?;
+    env.add_template("dispatch", TEMPLATE)?;
+
+    #[derive(serde::Serialize)]
+    struct Dispatch {
+        pattern: String,
+        suffix: &'static str,
+        upstream_name: String,
+        upstream: String,
+    }
 
     #[derive(serde::Serialize)]
     struct Ctx<'a> {
-        hosts: &'a [RenderHost<'a>],
-    }
-
-    #[derive(serde::Serialize)]
-    struct RenderHost<'a> {
-        host: &'a str,
-        port: u16,
-        listen: u16,
-        redirect: Option<u16>,
-        tls: bool,
-        cert: Option<&'a str>,
-        locations: &'a [Location],
-    }
-
-    #[derive(serde::Serialize)]
-    struct ConsoleCtx<'a> {
-        names: &'a [String],
-        listen: u16,
-        redirect: Option<u16>,
-        tls: bool,
-        cert: Option<&'a str>,
-        upstream: &'a str,
+        dispatch: &'a [Dispatch],
     }
 
     let mut hosts = group_routes(routes);
@@ -129,21 +120,38 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
         }
     }
 
-    let rendered_hosts: Vec<RenderHost<'_>> = hosts
-        .iter()
-        .map(|host| {
-            let (listen, redirect) = listen_for(host.port, host.tls);
-            RenderHost {
-                host: &host.host,
-                port: host.port,
-                listen,
-                redirect,
-                tls: host.tls,
-                cert: host.cert.as_deref(),
-                locations: &host.locations,
-            }
-        })
-        .collect();
+    let mut dispatch = Vec::new();
+    for host in &hosts {
+        for location in &host.locations {
+            let suffix = if location.path == "/" {
+                ""
+            } else {
+                "(?:/|\\?|$)"
+            };
+            dispatch.push(Dispatch {
+                pattern: format!(
+                    "{}\\|{}\\|{}",
+                    host.port,
+                    host_pattern(&host.host),
+                    regex_escape(&location.path)
+                ),
+                suffix,
+                upstream_name: format!("nginz_route_{}", dispatch.len()),
+                upstream: location.upstream.clone(),
+            });
+        }
+    }
+    if let Some(console) = console {
+        for name in &console.names {
+            dispatch.push(Dispatch {
+                pattern: format!("{}\\|{}\\|", console.port, host_pattern(name)),
+                suffix: "",
+                upstream_name: format!("nginz_route_{}", dispatch.len()),
+                upstream: console.upstream.clone(),
+            });
+        }
+    }
+    dispatch.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()));
 
     let mut out = String::new();
     out.push_str("# nginz generated configuration - do not edit by hand\n");
@@ -170,22 +178,8 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
     }
     out.push('\n');
 
-    if let Some(console) = console {
-        if !console.names.is_empty() {
-            let (listen, redirect) = listen_for(console.port, console.tls);
-            let ctx = ConsoleCtx {
-                names: &console.names,
-                listen,
-                redirect,
-                tls: console.tls,
-                cert: console.cert.as_deref(),
-                upstream: &console.upstream,
-            };
-            out.push_str(&env.get_template("console")?.render(Serde(ctx))?);
-        }
-    }
-    out.push_str(&env.get_template("server")?.render(Serde(Ctx {
-        hosts: &rendered_hosts,
+    out.push_str(&env.get_template("dispatch")?.render(Serde(Ctx {
+        dispatch: &dispatch,
     }))?);
     Ok(out)
 }
@@ -322,9 +316,9 @@ mod tests {
     #[test]
     fn renders_server_block() {
         let config = render(&[route()], None).unwrap();
-        assert!(config.contains("server_name api.example.com;"));
-        assert!(config.contains("proxy_pass http://api:8080;"));
-        assert!(config.contains("listen 8080;"));
+        assert!(config.contains("listen 8080 default_server;"));
+        assert!(config.contains(r"80\|api\.example\.com\|/"));
+        assert!(config.contains("server api:8080;"));
     }
 
     #[test]
@@ -333,9 +327,9 @@ mod tests {
         custom.host = "10.0.0.7".into();
         custom.port = 37002;
         let config = render(&[custom], None).unwrap();
-        assert!(config.contains("listen 37002;"));
-        assert!(config.contains("server_name 10.0.0.7;"));
-        assert!(config.contains("proxy_pass http://api:8080;"));
+        assert!(config.contains("listen 8080 default_server;"));
+        assert!(config.contains(r"37002\|10\.0\.0\.7\|/"));
+        assert!(config.contains("server api:8080;"));
     }
 
     #[test]
@@ -344,8 +338,8 @@ mod tests {
         r.tls = true;
         r.cert = Some("wildcard".into());
         let config = render(&[r], None).unwrap();
-        assert!(config.contains("listen 8443 ssl;"));
-        assert!(config.contains("ssl_certificate     /etc/nginx/certs/wildcard.crt;"));
+        assert!(config.contains(r"80\|api\.example\.com\|/"));
+        assert!(!config.contains("ssl_certificate"));
     }
 
     #[test]
@@ -357,10 +351,9 @@ mod tests {
         second.upstream = "api-admin:8080".into();
 
         let config = render(&[route(), second], None).unwrap();
-        assert_eq!(config.matches("server_name api.example.com;").count(), 1);
-        assert!(config.contains("location / {"));
-        assert!(config.contains("location /admin {"));
-        assert!(config.contains("proxy_pass http://api-admin:8080;"));
+        assert_eq!(config.matches("server_name _;").count(), 1);
+        assert!(config.contains(r"80\|api\.example\.com\|/admin"));
+        assert!(config.contains("server api-admin:8080;"));
     }
 
     #[test]
@@ -374,8 +367,9 @@ mod tests {
             upstream: "nginz-control:8090".into(),
         };
         let config = render(&[route()], Some(&console)).unwrap();
-        assert!(config.contains("server_name *.example.com 192.168.1.10;"));
-        assert!(config.contains("proxy_pass http://nginz-control:8090;"));
+        assert!(config.contains(r"80\|[^|]+\.example\.com\|"));
+        assert!(config.contains(r"80\|192\.168\.1\.10\|"));
+        assert!(config.contains("server nginz-control:8090;"));
         // The console is deployment config, not a label-derived route.
         assert!(config.contains("# admin console vhost: yes"));
     }
@@ -391,9 +385,9 @@ mod tests {
             upstream: "nginz-control:8090".into(),
         };
         let config = render(&[], Some(&console)).unwrap();
-        assert!(config.contains("listen 8443 ssl;"));
-        assert!(config.contains("ssl_certificate     /etc/nginx/certs/wildcard.crt;"));
-        assert!(config.contains("return 301 https://$host$request_uri;"));
+        assert!(config.contains(r"80\|nginz\.example\.com\|"));
+        assert!(!config.contains("ssl_certificate"));
+        assert!(!config.contains("return 301 https://$host$request_uri;"));
     }
 
     #[test]
@@ -412,10 +406,9 @@ mod tests {
             upstream: "nginz-control:8090".into(),
         };
         let config = render(&[api], Some(&console)).unwrap();
-        assert_eq!(config.matches("server_name api.example.com;").count(), 1);
-        assert!(config.contains("location /v1 {"));
-        assert!(config.contains("location / {"));
-        assert!(config.contains("proxy_pass http://nginz-control:8090;"));
+        assert_eq!(config.matches("server_name _;").count(), 1);
+        assert!(config.contains(r"80\|api\.example\.com\|/v1"));
+        assert!(config.contains("server nginz-control:8090;"));
         assert!(config.contains("# admin console merged into: api.example.com"));
         assert!(!config.contains("# admin console vhost: yes"));
     }

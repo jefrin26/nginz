@@ -57,8 +57,8 @@ podman run -d --name whoami --network synapse-bridge \
   traefik/whoami
 ```
 
-This serves the container at `http://whoami.example.com:37002/`. For an IP
-address, the port is the route identifier:
+This serves the container at the host Nginx listener configured for
+`whoami.example.com`. For an IP address, the port is the route identifier:
 
 ```text
 http://10.0.0.7:37002/  ->  container:37002
@@ -80,8 +80,15 @@ single writer.
 ### TLS
 
 TLS termination is handled by the host Nginx. The container listens only on
-plain HTTP at `127.0.0.1:8080`; configure the host proxy to forward
-`X-Forwarded-Proto` along with the request.
+plain HTTP at `127.0.0.1:8080`; configure each host listener to proxy there
+and forward both the original scheme and port:
+
+```nginx
+proxy_pass http://127.0.0.1:8080;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Port $server_port;
+```
 
 ## The three contracts
 
@@ -256,12 +263,13 @@ Compose expresses the same mapping with
 
 ### How requests reach a container
 
-Routes listen publicly on `host:nginz.port` and proxy to
-`http://<container-name>:<nginz.upstream_port>`, never to an IP. If
-`nginz.upstream_port` is omitted, it equals `nginz.port`. Name resolution comes
-from Podman's aardvark-dns, which only works on a user-defined network — that
-is why everything shares `synapse-bridge` rather than using the default bridge
-or host networking.
+The host Nginx listens on the route's public port and proxies every request to
+nginz's single `127.0.0.1:8080` listener. nginz dispatches using the forwarded
+port and host, then proxies to `http://<container-name>:<nginz.upstream_port>`,
+never to an IP. If `nginz.upstream_port` is omitted, it equals `nginz.port`.
+Name resolution comes from Podman's aardvark-dns, which only works on a
+user-defined network — that is why everything shares `synapse-bridge` rather
+than using the default bridge or host networking.
 
 ## Configuration
 
@@ -285,8 +293,9 @@ or host networking.
 `NGINZ_SOURCE=static` serves a fixed demo dataset and does not wait for the
 nginx agent, which makes it usable without Podman or nginx.
 
-Compose also reads `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT` and
-`NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
+Compose also reads `NGINZ_BIND_IP`, `NGINZ_EDGE_PORT_RANGE`,
+`NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT` and `NGINZ_PODMAN_SOCK`;
+`.env.example` documents each one.
 
 ## Local development
 
