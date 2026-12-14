@@ -77,19 +77,11 @@ does not change them, so changing a label means recreating the container.
 Keeping labels and the UI apart is what lets the UI stay read-only with a
 single writer.
 
-### Certificates
+### TLS
 
-Mount a certificates directory at `/etc/nginx/certs`. With compose, that
-directory is `NGINZ_CERTS_DIR` (default `./certs`).
-`nginz.cert` is a slug, not a path:
-
-```
-certs/
-├── wildcard.crt
-└── wildcard.key
-```
-
-Renewing a file is picked up on the next nginx reload.
+TLS termination is handled by the host Nginx. The container listens only on
+plain HTTP at `127.0.0.1:8080`; configure the host proxy to forward
+`X-Forwarded-Proto` along with the request.
 
 ## The three contracts
 
@@ -169,8 +161,6 @@ protocol or `minijinja`.
 Prerequisites:
 
 ```sh
-# allow binding 80/443 as an unprivileged user
-sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0
 # keep user services and the Podman API alive without a login session
 loginctl enable-linger "$USER"
 systemctl --user enable --now podman.socket
@@ -180,7 +170,7 @@ Configure and run:
 
 ```sh
 cp .env.example .env
-$EDITOR .env                 # addresses, ports, certificates, admin password
+$EDITOR .env                 # addresses and admin password
 podman compose up -d
 ```
 
@@ -194,7 +184,7 @@ nginx sources change — that additionally rebuilds the two images.
 Tear down with `podman compose down`; volumes are kept.
 
 After start, the admin console is at <http://127.0.0.1:8090> and, when
-`NGINZ_ADDRESSES` is set, on those names through nginx on ports 80/443.
+`NGINZ_ADDRESSES` is set, through the host Nginx proxy.
 
 ### Addresses, ports and the admin console
 
@@ -224,10 +214,8 @@ HTTP port. When a route already uses a console name and port, the console's
 serves `/`, the console cannot share the pair and is skipped with a
 `console_host_conflict` issue; the direct listener still works. An exact
 console name coexists with a route wildcard (and vice versa), because nginx
-prefers the exact name and keeps both blocks. Set `NGINZ_CONSOLE_TLS=true` and
-`NGINZ_CONSOLE_CERT=<name>` to terminate TLS for standalone console vhosts with
-a certificate already in `NGINZ_CERTS_DIR`; a merged console inherits the
-route's TLS settings.
+prefers the exact name and keeps both blocks. TLS for public traffic is
+terminated by the host Nginx before requests reach nginz.
 
 `NGINZ_ADMIN_USER` / `NGINZ_ADMIN_PASSWORD` enable HTTP Basic auth in the
 control plane. The whole console and API are covered; only `/api/health` stays
@@ -236,9 +224,8 @@ password with `openssl rand -hex 16`. An empty password disables auth and
 should only be used for local development.
 
 Basic auth protects access, not the transport: over plain HTTP the password is
-readable on the wire. On a public host, enable `NGINZ_CONSOLE_TLS` (or reach the
-loopback listener through an SSH tunnel) rather than exposing the console over
-port 80.
+readable on the wire. On a public host, use the host Nginx TLS listener (or
+reach the loopback listener through an SSH tunnel).
 
 ### As systemd units (Quadlet)
 
@@ -259,10 +246,6 @@ addresses and admin password, for example:
 # in nginz-control.container, under [Container]
 EnvironmentFile=/home/you/code/nginz/.env
 ```
-
-The nginx unit mounts `%h/.config/nginz/certs` as the certificate directory;
-change that `Volume=` line to the absolute path of `NGINZ_CERTS_DIR` if you
-keep certificates somewhere else.
 
 If you run Podman *inside* a container or on a system without SELinux
 relabelling, drop the `,z` / `:z` suffixes.
@@ -285,8 +268,6 @@ or host networking.
 | Variable                 | Default                                 | Meaning                                                  |
 | ------------------------ | --------------------------------------- | -------------------------------------------------------- |
 | `NGINZ_ADDRESSES`        | empty                                   | Names/IPs for the console vhost and route allow-list      |
-| `NGINZ_CONSOLE_TLS`      | `false`                                 | Serve the console over HTTPS                              |
-| `NGINZ_CONSOLE_CERT`     | empty                                   | Certificate name in `NGINZ_CERTS_DIR` for the console     |
 | `NGINZ_CONSOLE_UPSTREAM` | `nginz-control:8090`                    | Where nginx sends console/API traffic                     |
 | `NGINZ_ADMIN_USER`       | `admin`                                 | HTTP Basic auth user                                      |
 | `NGINZ_ADMIN_PASSWORD`   | empty (auth disabled)                   | HTTP Basic auth password                                  |
@@ -304,9 +285,8 @@ or host networking.
 `NGINZ_SOURCE=static` serves a fixed demo dataset and does not wait for the
 nginx agent, which makes it usable without Podman or nginx.
 
-Compose also reads `NGINZ_BIND_IP`, `NGINZ_HTTP_PORT`,
-`NGINZ_HTTPS_PORT`, `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT`,
-`NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
+Compose also reads `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT` and
+`NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
 
 ## Local development
 
@@ -353,7 +333,6 @@ nginx/                  nginx image: nginx.conf, entrypoint, reload agent
 control/                control-plane image (Rust + built React app)
 web/                    React admin console (Vite + TS + TanStack Query)
 deploy/                 run/stop scripts and rootless Quadlet units
-certs/                  TLS certificates (contents ignored by git)
 compose.yml             two services, one network, one volume
 .env.example            every deployment setting, documented
 ```

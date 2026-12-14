@@ -14,12 +14,10 @@ RemapUsers=keep-id
 RemapUid=10001
 RemapGid=10001
 
-# Inside the container nginx listens on unprivileged 8080/8443.
-PublishPort=80:8080
-PublishPort=443:8443
+# Host nginx terminates external traffic and proxies to this listener.
+PublishPort=127.0.0.1:8080:8080
 
 Volume=nginz-config:/config:z
-Volume=%h/.config/nginz/certs:/etc/nginx/certs:ro,z
 
 # Belt and braces: nginz never routes traffic to itself.
 Label=nginz.self=true

@@ -8,7 +8,7 @@
 # changes never require an image rebuild.
 #
 # Podman-specific bits are marked; with Docker, delete the two `userns_mode`
-# lines and set NGINZ_CERTS_DIR to a directory readable by uid 10001.
+# lines.
 
 name: nginz
 
@@ -64,14 +64,13 @@ services:
     networks:
       - synapse-bridge
     # Podman: host user maps to 10001 inside, which is the uid both images run
-    # as. Required so the read-only certs bind mount is readable.
+    # as.
     userns_mode: "keep-id:uid=10001,gid=10001"
     ports:
-      - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTP_PORT:-80}:8080"
-      - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTPS_PORT:-443}:8443"
+      # Host nginx terminates external traffic and proxies to this listener.
+      - "127.0.0.1:8080:8080"
     volumes:
       - nginz-config:/config
-      - "${NGINZ_CERTS_DIR:-./certs}:/etc/nginx/certs:ro,z"
     labels:
       nginz.self: "true"
 
