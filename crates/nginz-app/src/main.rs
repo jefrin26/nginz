@@ -1,0 +1,439 @@
+//! The nginz control plane binary.
+//!
+//! Two long-lived tasks:
+//!   - reconcile: discover -> validate -> render -> hand to nginx agent
+//!   - stats:     poll nginx `stub_status` + Podman stats -> ring buffer
+//!
+//! plus the axum HTTP server that serves the React admin console and API.
+
+use anyhow::{bail, Context, Result};
+use nginz_api::dto::ApplyStatusDto;
+use nginz_api::{router, AdminAuth, AppState};
+use nginz_domain::{build_discovery_with, console_hosts, Addresses};
+use nginz_nginx::{sha256_hex, Applier, ConsoleVhost};
+use nginz_podman::{ContainerSource, PodmanSource, StaticSource};
+use nginz_stats::{now_ms, Sample, StatsStore, StubStatusPoller};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Podman,
+    Static,
+    Auto,
+}
+
+/// Everything the reconcile loop needs to turn discovery into configuration.
+/// Cloned into the task; the rest of [`Config`] is startup-only.
+#[derive(Clone)]
+struct EdgeConfig {
+    addresses: Addresses,
+    console_tls: bool,
+    console_cert: Option<String>,
+    console_upstream: String,
+}
+
+struct Config {
+    config_dir: PathBuf,
+    listen: SocketAddr,
+    web_dir: PathBuf,
+    source: SourceKind,
+    podman_sock: String,
+    stats_url: String,
+    reconcile_ms: u64,
+    stats_ms: u64,
+    stale_after_ms: u64,
+    stats_capacity: usize,
+    wait_for_apply: bool,
+    admin: Option<AdminAuth>,
+    edge: EdgeConfig,
+}
+
+impl Config {
+    fn from_env() -> Result<Self> {
+        let source = match std::env::var("NGINZ_SOURCE").as_deref() {
+            Ok("podman") => SourceKind::Podman,
+            Ok("static") => SourceKind::Static,
+            _ => SourceKind::Auto,
+        };
+        let reconcile_ms = env_u64("NGINZ_RECONCILE_MS", 3_000);
+
+        let addresses = Addresses::parse(&std::env::var("NGINZ_ADDRESSES").unwrap_or_default())
+            .map_err(|error| anyhow::anyhow!("NGINZ_ADDRESSES: {error}"))?;
+        let console_tls = env_bool("NGINZ_CONSOLE_TLS");
+        let console_cert = non_empty("NGINZ_CONSOLE_CERT");
+        if let Some(cert) = &console_cert {
+            nginz_domain::validate_slug(cert)
+                .map_err(|error| anyhow::anyhow!("NGINZ_CONSOLE_CERT: {error}"))?;
+        }
+        if console_tls && console_cert.is_none() {
+            bail!("NGINZ_CONSOLE_TLS=true requires NGINZ_CONSOLE_CERT (a file name in certs/)");
+        }
+
+        let console_upstream =
+            std::env::var("NGINZ_CONSOLE_UPSTREAM").unwrap_or_else(|_| "nginz-control:8090".into());
+        validate_upstream(&console_upstream)
+            .context("NGINZ_CONSOLE_UPSTREAM must be <container>:<port>")?;
+
+        let admin = non_empty("NGINZ_ADMIN_PASSWORD").map(|password| AdminAuth {
+            user: non_empty("NGINZ_ADMIN_USER").unwrap_or_else(|| "admin".to_string()),
+            password,
+        });
+
+        Ok(Self {
+            config_dir: std::env::var("NGINZ_CONFIG_DIR")
+                .unwrap_or_else(|_| "/config".into())
+                .into(),
+            listen: std::env::var("NGINZ_LISTEN")
+                .unwrap_or_else(|_| "0.0.0.0:8090".into())
+                .parse()
+                .context("NGINZ_LISTEN must be host:port")?,
+            web_dir: std::env::var("NGINZ_WEB_DIR")
+                .unwrap_or_else(|_| "web/dist".into())
+                .into(),
+            source,
+            podman_sock: std::env::var("NGINZ_PODMAN_SOCK")
+                .unwrap_or_else(|_| "/run/podman/podman.sock".into()),
+            stats_url: std::env::var("NGINZ_STATS_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8081/stub_status".into()),
+            reconcile_ms,
+            stats_ms: env_u64("NGINZ_STATS_MS", 5_000),
+            stale_after_ms: env_u64("NGINZ_STALE_MS", reconcile_ms.saturating_mul(4).max(10_000)),
+            stats_capacity: env_u64("NGINZ_STATS_CAPACITY", 720) as usize,
+            wait_for_apply: !matches!(source, SourceKind::Static),
+            admin,
+            edge: EdgeConfig {
+                addresses,
+                console_tls,
+                console_cert,
+                console_upstream,
+            },
+        })
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str) -> bool {
+    std::env::var(key)
+        .map(|value| {
+            value.eq_ignore_ascii_case("true") || value == "1" || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The console upstream is interpolated into `proxy_pass`, so keep it to the
+/// same shape as a route upstream rather than trusting the environment.
+fn validate_upstream(value: &str) -> Result<()> {
+    let (host, port) = value
+        .rsplit_once(':')
+        .with_context(|| format!("'{value}' is not <container>:<port>"))?;
+    nginz_domain::validate_container_name(host).map_err(|error| anyhow::anyhow!("{error}"))?;
+    port.parse::<u16>()
+        .with_context(|| format!("'{port}' is not a port"))?;
+    Ok(())
+}
+
+fn build_source(config: &Config) -> Result<(Arc<dyn ContainerSource>, String)> {
+    match config.source {
+        SourceKind::Static => Ok((Arc::new(StaticSource), "static".to_string())),
+        SourceKind::Podman => {
+            let source = PodmanSource::connect(&config.podman_sock)
+                .with_context(|| format!("connect to podman socket {}", config.podman_sock))?;
+            Ok((Arc::new(source), "podman".to_string()))
+        }
+        SourceKind::Auto => match PodmanSource::connect(&config.podman_sock) {
+            Ok(source) => Ok((Arc::new(source), "podman".to_string())),
+            Err(error) => {
+                warn!(%error, "podman socket unavailable, falling back to static source");
+                Ok((Arc::new(StaticSource), "static-fallback".to_string()))
+            }
+        },
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    init_tracing();
+    let config = Config::from_env()?;
+    let (source, source_label) = build_source(&config)?;
+    info!(source = %source_label, config_dir = %config.config_dir.display(), "starting nginz");
+
+    if config.admin.is_none() {
+        warn!("NGINZ_ADMIN_PASSWORD is empty: the admin console is unauthenticated");
+    }
+    if config.edge.addresses.is_empty() {
+        info!("NGINZ_ADDRESSES is empty: no console vhost, console only on its own port");
+    } else {
+        info!(
+            addresses = %config.edge.addresses.describe(),
+            tls = config.edge.console_tls,
+            "admin console served by nginx on these addresses"
+        );
+    }
+
+    let applier = Applier::new(&config.config_dir);
+    applier.ensure_dirs().context("create config directories")?;
+
+    let stats = Arc::new(StatsStore::new(config.stats_capacity));
+    let (reconcile_tx, reconcile_rx) = mpsc::channel(8);
+    let state = Arc::new(AppState::new(
+        config.config_dir.clone(),
+        source_label,
+        config.stale_after_ms,
+        stats,
+        reconcile_tx,
+        config.admin.clone(),
+    ));
+
+    // Reconcile once before serving so the UI has data immediately.
+    reconcile_once(
+        &state,
+        source.as_ref(),
+        &applier,
+        &config.edge,
+        config.wait_for_apply,
+    )
+    .await;
+
+    tokio::spawn(reconcile_loop(
+        state.clone(),
+        source.clone(),
+        applier,
+        reconcile_rx,
+        config.edge.clone(),
+        config.reconcile_ms,
+        config.wait_for_apply,
+    ));
+    tokio::spawn(stats_loop(
+        state.clone(),
+        source,
+        config.stats_url.clone(),
+        config.stats_ms,
+    ));
+
+    let app = router(state.clone(), config.web_dir.clone());
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("bind {}", config.listen))?;
+    info!(listen = %config.listen, "control plane ready");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("http server")?;
+    Ok(())
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("nginz=info,tower_http=warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn reconcile_once(
+    state: &Arc<AppState>,
+    source: &dyn ContainerSource,
+    applier: &Applier,
+    edge: &EdgeConfig,
+    wait_for_apply: bool,
+) {
+    let containers = match source.containers().await {
+        Ok(containers) => containers,
+        Err(error) => {
+            warn!(%error, "container discovery failed");
+            state.publish_source_error(error.to_string());
+            return;
+        }
+    };
+
+    let mut discovery = build_discovery_with(containers, &edge.addresses);
+
+    // The console vhost is deployment configuration, not a labelled route, so
+    // it never shows up in the route list. A name a route already owns is
+    // either merged into that route's server block or reported as unusable.
+    let placement = console_hosts(&discovery.routes, &edge.addresses);
+    if !placement.issues.is_empty() {
+        discovery.issues.extend(placement.issues);
+        discovery
+            .issues
+            .sort_by(|a, b| (&a.container, &a.code).cmp(&(&b.container, &b.code)));
+    }
+    let console = if placement.standalone.is_empty() && placement.merged.is_empty() {
+        None
+    } else {
+        Some(ConsoleVhost {
+            names: placement.standalone,
+            merged: placement.merged,
+            tls: edge.console_tls,
+            cert: edge.console_cert.clone(),
+            upstream: edge.console_upstream.clone(),
+        })
+    };
+
+    let rendered = match nginz_nginx::render(&discovery.routes, console.as_ref()) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            warn!(%error, "config render failed");
+            state.publish_source_error(error.to_string());
+            return;
+        }
+    };
+    let hash = sha256_hex(&rendered);
+
+    // Skip the submit+reload entirely when nothing changed *and* the last
+    // apply reached a verdict. A submission that never got a response (agent
+    // missing, nginx restarting) is retried on the next tick instead of being
+    // stuck in "pending" forever.
+    let unchanged = state.render_hash().as_deref() == Some(hash.as_str());
+    let settled = state.status_response().await.ok.is_some();
+    if !(unchanged && settled) {
+        match applier.submit(&rendered) {
+            Ok(_) if wait_for_apply => {
+                let status = wait_for_status(applier, &hash).await;
+                state.set_apply(status).await;
+            }
+            Ok(_) => {
+                // No nginx agent in static mode: install directly so the
+                // console has something real to show.
+                if let Err(error) = applier.install_direct(&rendered) {
+                    warn!(%error, "failed to install config directly");
+                }
+                state
+                    .set_apply(ApplyStatusDto {
+                        ok: Some(true),
+                        hash: Some(hash.clone()),
+                        error: None,
+                        checked_ms: Some(now_ms()),
+                    })
+                    .await;
+            }
+            Err(error) => {
+                warn!(%error, "failed to submit candidate config");
+                state.publish_source_error(format!("submit failed: {error}"));
+                return;
+            }
+        }
+    }
+
+    state.publish(&discovery, Some(hash));
+}
+
+async fn wait_for_status(applier: &Applier, hash: &str) -> ApplyStatusDto {
+    for _ in 0..30 {
+        if let Some(status) = applier.read_status() {
+            if status.hash == hash {
+                return ApplyStatusDto {
+                    ok: Some(status.ok),
+                    hash: Some(status.hash),
+                    error: status.error,
+                    checked_ms: Some(now_ms()),
+                };
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ApplyStatusDto {
+        ok: None,
+        hash: Some(hash.to_string()),
+        error: Some("nginx agent did not respond (is the nginx container running?)".into()),
+        checked_ms: Some(now_ms()),
+    }
+}
+
+async fn reconcile_loop(
+    state: Arc<AppState>,
+    source: Arc<dyn ContainerSource>,
+    applier: Applier,
+    mut trigger: mpsc::Receiver<()>,
+    edge: EdgeConfig,
+    interval_ms: u64,
+    wait_for_apply: bool,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(100)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // consume the immediate first tick
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = trigger.recv() => {
+                if changed.is_none() {
+                    return;
+                }
+            }
+        }
+        reconcile_once(&state, source.as_ref(), &applier, &edge, wait_for_apply).await;
+    }
+}
+
+async fn stats_loop(
+    state: Arc<AppState>,
+    source: Arc<dyn ContainerSource>,
+    stats_url: String,
+    interval_ms: u64,
+) {
+    let poller = StubStatusPoller::new(stats_url);
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(500)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        let nginx = match poller.fetch().await {
+            Ok(stats) => Some(stats),
+            Err(error) => {
+                tracing::debug!(%error, "stub_status unavailable");
+                None
+            }
+        };
+        let containers = source.stats().await.unwrap_or_default();
+        state
+            .stats
+            .push(Sample {
+                ts_ms: now_ms(),
+                nginx,
+                containers,
+            })
+            .await;
+        ticker.tick().await;
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received");
+}

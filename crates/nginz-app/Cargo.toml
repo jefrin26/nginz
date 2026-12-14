@@ -1,0 +1,18 @@
+[package]
+name = "nginz-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+nginz-api = { version = "0.1.0", path = "../nginz-api" }
+nginz-domain = { version = "0.1.0", path = "../nginz-domain" }
+nginz-nginx = { version = "0.1.0", path = "../nginz-nginx" }
+nginz-podman = { version = "0.1.0", path = "../nginz-podman" }
+nginz-stats = { version = "0.1.0", path = "../nginz-stats" }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

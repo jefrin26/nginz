@@ -1,0 +1,13 @@
+[package]
+name = "nginz-podman"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+bollard = "0.22.0"
+futures = "0.3.34"
+nginz-domain = { version = "0.1.0", path = "../nginz-domain" }
+thiserror = "2.0.21"
+tracing = "0.1.44"

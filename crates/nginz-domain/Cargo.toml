@@ -1,0 +1,9 @@
+[package]
+name = "nginz-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"

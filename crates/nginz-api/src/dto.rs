@@ -1,0 +1,191 @@
+//! The server-side ViewModel: view-shaped DTOs plus the mapping from the
+//! domain Model. These are the only types that cross to React, and TypeScript
+//! bindings are generated from them (`ts-rs`), so the UI cannot drift.
+
+use nginz_domain::{ContainerStat, Issue, Route};
+use nginz_stats::{NginxStats, Sample};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct IssueDto {
+    pub container: String,
+    pub code: String,
+    pub message: String,
+}
+
+impl From<&Issue> for IssueDto {
+    fn from(issue: &Issue) -> Self {
+        Self {
+            container: issue.container.clone(),
+            code: issue.code.clone(),
+            message: issue.message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RouteDto {
+    pub id: String,
+    pub container: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub tls: bool,
+    pub cert: Option<String>,
+    pub upstream: String,
+}
+
+impl From<&Route> for RouteDto {
+    fn from(route: &Route) -> Self {
+        Self {
+            id: route.id.clone(),
+            container: route.container.clone(),
+            host: route.host.clone(),
+            port: route.port,
+            path: route.path.clone(),
+            tls: route.tls,
+            cert: route.cert.clone(),
+            upstream: route.upstream.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RoutesResponse {
+    pub routes: Vec<RouteDto>,
+    pub issues: Vec<IssueDto>,
+    pub render_hash: Option<String>,
+    #[ts(type = "number")]
+    pub last_reconcile_ms: Option<u64>,
+    pub stale: bool,
+    pub source_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApplyStatusDto {
+    /// `None` means no agent response yet (still pending).
+    pub ok: Option<bool>,
+    pub hash: Option<String>,
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub checked_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NginxStatsDto {
+    #[ts(type = "number")]
+    pub active: u64,
+    #[ts(type = "number")]
+    pub accepts: u64,
+    #[ts(type = "number")]
+    pub handled: u64,
+    #[ts(type = "number")]
+    pub requests: u64,
+    #[ts(type = "number")]
+    pub reading: u64,
+    #[ts(type = "number")]
+    pub writing: u64,
+    #[ts(type = "number")]
+    pub waiting: u64,
+}
+
+impl From<&NginxStats> for NginxStatsDto {
+    fn from(stats: &NginxStats) -> Self {
+        Self {
+            active: stats.active,
+            accepts: stats.accepts,
+            handled: stats.handled,
+            requests: stats.requests,
+            reading: stats.reading,
+            writing: stats.writing,
+            waiting: stats.waiting,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ContainerStatDto {
+    pub id: String,
+    pub name: String,
+    pub cpu_percent: Option<f64>,
+    #[ts(type = "number | null")]
+    pub mem_used: Option<u64>,
+    #[ts(type = "number | null")]
+    pub mem_limit: Option<u64>,
+    #[ts(type = "number")]
+    pub net_rx: u64,
+    #[ts(type = "number")]
+    pub net_tx: u64,
+}
+
+impl From<&ContainerStat> for ContainerStatDto {
+    fn from(stat: &ContainerStat) -> Self {
+        Self {
+            id: stat.id.clone(),
+            name: stat.name.clone(),
+            cpu_percent: stat.cpu_percent,
+            mem_used: stat.mem_used,
+            mem_limit: stat.mem_limit,
+            net_rx: stat.net_rx,
+            net_tx: stat.net_tx,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SampleDto {
+    #[ts(type = "number")]
+    pub ts_ms: u64,
+    pub nginx: Option<NginxStatsDto>,
+    pub containers: Vec<ContainerStatDto>,
+}
+
+impl SampleDto {
+    pub fn from_sample(sample: &Sample) -> Self {
+        Self {
+            ts_ms: sample.ts_ms,
+            nginx: sample.nginx.as_ref().map(NginxStatsDto::from),
+            containers: sample
+                .containers
+                .iter()
+                .map(ContainerStatDto::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StatsResponse {
+    pub latest: Option<SampleDto>,
+    pub series: Vec<SampleDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HealthDto {
+    pub status: String,
+    pub version: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConfigDto {
+    pub hash: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReconcileResponse {
+    pub queued: bool,
+}
