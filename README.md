@@ -64,10 +64,8 @@ address, the port is the route identifier:
 http://10.0.0.7:37002/  ->  container:37002
 ```
 
-The nginx container must publish the requested public port. Compose publishes
-`37000-37999` by default; change `NGINZ_EDGE_PORT_RANGE` in `.env` if your
-labels use another range. If the application listens on a different internal
-port, add `nginz.upstream_port`:
+If the application listens on a different internal port, add
+`nginz.upstream_port`:
 
 ```yaml
 nginz.port: "37002"
@@ -307,10 +305,8 @@ or host networking.
 nginx agent, which makes it usable without Podman or nginx.
 
 Compose also reads `NGINZ_BIND_IP`, `NGINZ_HTTP_PORT`,
-`NGINZ_HTTPS_PORT`, `NGINZ_EDGE_PORT_RANGE`, `NGINZ_CONSOLE_BIND`,
-`NGINZ_CONSOLE_PORT`, `NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`;
-`.env.example` documents each one. Custom route ports must fall inside
-`NGINZ_EDGE_PORT_RANGE` so the nginx container can receive them.
+`NGINZ_HTTPS_PORT`, `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT`,
+`NGINZ_CERTS_DIR` and `NGINZ_PODMAN_SOCK`; `.env.example` documents each one.
 
 ## Local development
 
