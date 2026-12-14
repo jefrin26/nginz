@@ -1,0 +1,13 @@
+target/
+web/node_modules/
+web/dist/
+*.log
+.DS_Store
+crates/*/bindings/
+
+# Local secrets and TLS material.
+.env
+.env.*
+!.env.example
+certs/*
+!certs/.gitkeep

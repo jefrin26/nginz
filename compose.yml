@@ -1,0 +1,78 @@
+# nginz: nginx data plane + Rust control plane on a shared bridge network.
+#
+#   cp .env.example .env    # then edit it
+#   podman compose up -d --build
+#
+# Podman-specific bits are marked; with Docker, delete the two `userns_mode`
+# lines and set NGINZ_CERTS_DIR to a directory readable by uid 10001.
+
+name: nginz
+
+networks:
+  nginz-net:
+    name: nginz-net
+    driver: bridge
+
+volumes:
+  nginz-config:
+    # Match the name deploy/run.sh uses so the two launch paths share state.
+    name: nginz-config
+
+services:
+  nginx:
+    build:
+      context: ./nginx
+    image: localhost/nginz-nginx:latest
+    container_name: nginz-nginx
+    restart: unless-stopped
+    networks:
+      - nginz-net
+    # Podman: host user maps to 10001 inside, which is the uid both images run
+    # as. Required so the read-only certs bind mount is readable.
+    userns_mode: "keep-id:uid=10001,gid=10001"
+    ports:
+      - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTP_PORT:-80}:8080"
+      - "${NGINZ_BIND_IP:-0.0.0.0}:${NGINZ_HTTPS_PORT:-443}:8443"
+    volumes:
+      - nginz-config:/config:U,z
+      - "${NGINZ_CERTS_DIR:-./certs}:/etc/nginx/certs:ro,z"
+    labels:
+      nginz.self: "true"
+
+  control:
+    build:
+      context: .
+      dockerfile: control/Dockerfile
+    image: localhost/nginz-control:latest
+    container_name: nginz-control
+    restart: unless-stopped
+    networks:
+      - nginz-net
+    userns_mode: "keep-id:uid=10001,gid=10001"
+    depends_on:
+      - nginx
+    env_file:
+      - .env
+    environment:
+      NGINZ_SOURCE: podman
+      NGINZ_LISTEN: 0.0.0.0:8090
+      NGINZ_STATS_URL: http://nginz-nginx:8081/stub_status
+      # NGINZ_PODMAN_SOCK in .env is the *host* socket path used by the volume
+      # below; inside the container it is always /run/podman/podman.sock.
+      NGINZ_PODMAN_SOCK: /run/podman/podman.sock
+    ports:
+      # The console is also served by nginx on NGINZ_ADDRESSES; this direct
+      # port is the fallback (and the only way in when NGINZ_ADDRESSES is empty).
+      - "${NGINZ_CONSOLE_BIND:-127.0.0.1}:${NGINZ_CONSOLE_PORT:-8090}:8090"
+    volumes:
+      - nginz-config:/config:U,z
+      # Rootless Podman API of the user running compose.
+      - "${NGINZ_PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock"
+    labels:
+      nginz.self: "true"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s

@@ -1,0 +1,32 @@
+[Unit]
+Description=nginz data plane (nginx + reload agent)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/nginz-nginx:latest
+ContainerName=nginz-nginx
+Network=nginz.network
+
+# Rootless: the host user appears inside the container as uid/gid 10001, which
+# is the uid both nginz images run as. Never runs as root on the host.
+RemapUsers=keep-id
+RemapUid=10001
+RemapGid=10001
+
+# Inside the container nginx listens on unprivileged 8080/8443.
+PublishPort=80:8080
+PublishPort=443:8443
+
+Volume=nginz-config:/config:z
+Volume=%h/.config/nginz/certs:/etc/nginx/certs:ro,z
+
+# Belt and braces: nginz never routes traffic to itself.
+Label=nginz.self=true
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

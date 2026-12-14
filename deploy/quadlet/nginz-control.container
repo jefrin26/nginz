@@ -1,0 +1,36 @@
+[Unit]
+Description=nginz control plane (API + admin console)
+Wants=network-online.target podman.socket
+After=network-online.target nginz-nginx.service
+Requires=nginz-nginx.service
+
+[Container]
+Image=localhost/nginz-control:latest
+ContainerName=nginz-control
+Network=nginz.network
+
+RemapUsers=keep-id
+RemapUid=10001
+RemapGid=10001
+
+# The admin console is an operator tool: bind it to loopback only.
+PublishPort=127.0.0.1:8090:8090
+
+Volume=nginz-config:/config:z
+# Talk to the *user's* Podman API, not a system-wide one.
+Volume=%t/podman/podman.sock:/run/podman/podman.sock
+
+Environment=NGINZ_SOURCE=podman
+Environment=NGINZ_STATS_URL=http://nginz-nginx:8081/stub_status
+Environment=RUST_LOG=nginz=info
+# To use the same settings as compose, add an absolute path:
+# EnvironmentFile=/home/you/code/containers/nginz/.env
+
+Label=nginz.self=true
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

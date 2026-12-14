@@ -1,0 +1,5 @@
+[Unit]
+Description=nginz shared bridge network
+
+[Network]
+Driver=bridge
