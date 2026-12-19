@@ -99,7 +99,11 @@ The DTOs derive `ts-rs`, so `web/src/bindings/` is generated, never
 hand-written. The browser has no route to Podman or nginx.
 
 ```
-GET  /api/health          control-plane identity and active source
+GET  /api/health          control-plane identity and active source (public)
+GET  /api/session         current auth state (public)
+POST /api/setup           first-run admin credential, bcrypt-hashed (public once)
+POST /api/login           create a cookie session (public)
+POST /api/logout          revoke the cookie session (public)
 GET  /api/routes          desired routes + rejected containers + render hash
 GET  /api/status          result of the last config apply
 GET  /api/stats           ring-buffer snapshot
@@ -224,15 +228,20 @@ console name coexists with a route wildcard (and vice versa), because nginx
 prefers the exact name and keeps both blocks. TLS for public traffic is
 terminated by the host Nginx before requests reach nginz.
 
-`NGINZ_ADMIN_USER` / `NGINZ_ADMIN_PASSWORD` enable HTTP Basic auth in the
-control plane. The whole console and API are covered; only `/api/health` stays
-open so the container health check does not need credentials. Generate a
-password with `openssl rand -hex 16`. An empty password disables auth and
-should only be used for local development.
+The admin password is not configured in `.env`. On the first visit the console
+shows a setup screen where you choose a username and password. nginz stores
+only a bcrypt hash at `/config/auth/admin.json` on the shared config volume;
+the plaintext password is never written to disk. Later visits use an in-app
+login form backed by an `HttpOnly` cookie session. Only `/api/health` stays
+public so the container health check does not need credentials; the static
+SPA is public so the setup/login screen can load.
 
-Basic auth protects access, not the transport: over plain HTTP the password is
-readable on the wire. On a public host, use the host Nginx TLS listener (or
-reach the loopback listener through an SSH tunnel).
+The first visitor claims the console, so do the initial setup from a trusted
+network. The password still crosses the wire when submitted: on a public host,
+use the host Nginx TLS listener (or reach the loopback listener through an SSH
+tunnel). To reset a forgotten password, delete `/config/auth/admin.json` in
+the control container and restart it; the setup screen returns. Sessions are
+in-memory and are revoked on restart.
 
 ### As systemd units (Quadlet)
 
@@ -277,8 +286,6 @@ than using the default bridge or host networking.
 | ------------------------ | --------------------------------------- | -------------------------------------------------------- |
 | `NGINZ_ADDRESSES`        | empty                                   | Names/IPs for the console vhost and route allow-list      |
 | `NGINZ_CONSOLE_UPSTREAM` | `nginz-control:8090`                    | Where nginx sends console/API traffic                     |
-| `NGINZ_ADMIN_USER`       | `admin`                                 | HTTP Basic auth user                                      |
-| `NGINZ_ADMIN_PASSWORD`   | empty (auth disabled)                   | HTTP Basic auth password                                  |
 | `NGINZ_CONFIG_DIR`       | `/config`                               | Shared protocol volume                                    |
 | `NGINZ_LISTEN`           | `0.0.0.0:8090`                          | API/console bind address                                  |
 | `NGINZ_WEB_DIR`          | `web/dist`                              | Compiled admin console                                    |

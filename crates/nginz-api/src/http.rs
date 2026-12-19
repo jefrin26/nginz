@@ -3,19 +3,19 @@
 //! React never talks to Podman or nginx directly. Every response here is a
 //! view-shaped DTO; SSE pushes live stats on the same shapes.
 //!
-//! When `NGINZ_ADMIN_PASSWORD` is set, the whole console and API are behind
-//! HTTP Basic auth, except `/api/health` (used by container health checks).
+//! The console uses a first-run setup screen and cookie sessions instead of
+//! HTTP Basic auth, so browsers never show a native credential prompt. The
+//! admin password is stored only as a bcrypt hash in the shared config volume.
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use futures::Stream;
+use serde_json::json;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,31 +24,149 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::dto::{
-    ApplyStatusDto, ConfigDto, HealthDto, ReconcileResponse, RoutesResponse, StatsResponse,
+    ApplyStatusDto, ConfigDto, CredentialsDto, HealthDto, ReconcileResponse, RoutesResponse,
+    SessionDto, StatsResponse,
 };
-use crate::state::{AdminAuth, AppState};
+use crate::state::{AppState, AuthError, SESSION_COOKIE, SESSION_TTL_SECONDS};
 
 pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
-    let api = Router::new()
+    let public = Router::new()
         .route("/api/health", get(health))
+        .route("/api/session", get(session))
+        .route("/api/setup", post(setup))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout));
+
+    let protected = Router::new()
         .route("/api/routes", get(routes))
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
         .route("/api/stats/stream", get(stats_stream))
         .route("/api/config", get(config))
-        .route("/api/reconcile", post(reconcile));
+        .route("/api/reconcile", post(reconcile))
+        .layer(middleware::from_fn_with_state(state.clone(), require_admin));
 
     let index = web_dir.join("index.html");
     let static_files = ServeDir::new(web_dir).fallback(ServeFile::new(index));
 
-    api.fallback_service(static_files)
+    public
+        .merge(protected)
+        .fallback_service(static_files)
         .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state)
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthDto> {
     Json(state.health_response())
+}
+
+async fn session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<SessionDto> {
+    let needs_setup = !state.credentials.is_configured().await;
+    let username = if needs_setup {
+        None
+    } else {
+        session_user(&state, &headers).await
+    };
+    Json(SessionDto {
+        authenticated: username.is_some(),
+        needs_setup,
+        username,
+    })
+}
+
+async fn setup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<CredentialsDto>,
+) -> Response {
+    if state.credentials.is_configured().await {
+        return json_error(
+            StatusCode::CONFLICT,
+            "admin credentials are already configured",
+        );
+    }
+    let username = match validate_credentials(&input) {
+        Ok(username) => username,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+
+    match state
+        .credentials
+        .setup(username.clone(), input.password)
+        .await
+    {
+        Ok(()) => {
+            let token = state.sessions.create().await;
+            let mut response = (
+                StatusCode::CREATED,
+                Json(SessionDto {
+                    authenticated: true,
+                    needs_setup: false,
+                    username: Some(username),
+                }),
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert(header::SET_COOKIE, session_cookie(&token, &headers));
+            response
+        }
+        Err(AuthError::AlreadyConfigured) => json_error(
+            StatusCode::CONFLICT,
+            "admin credentials are already configured",
+        ),
+        Err(error) => {
+            eprintln!("nginz: failed to store admin credentials: {error}");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store credentials",
+            )
+        }
+    }
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<CredentialsDto>,
+) -> Response {
+    if !state.credentials.is_configured().await {
+        return needs_setup_response();
+    }
+    if !state
+        .credentials
+        .verify(input.username.trim(), &input.password)
+        .await
+    {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid username or password");
+    }
+
+    let token = state.sessions.create().await;
+    let username = state.credentials.username().await;
+    let mut response = (
+        StatusCode::OK,
+        Json(SessionDto {
+            authenticated: true,
+            needs_setup: false,
+            username,
+        }),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(&token, &headers));
+    response
+}
+
+async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = session_token(&headers) {
+        state.sessions.remove(token).await;
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, clear_cookie(&headers));
+    response
 }
 
 async fn routes(State(state): State<Arc<AppState>>) -> Json<RoutesResponse> {
@@ -86,70 +204,261 @@ async fn stats_stream(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-/// Gate everything behind HTTP Basic auth. `/api/health` stays open so a
-/// container health check does not need the password.
+/// Gate the protected API behind a valid session cookie. There is
+/// deliberately no `WWW-Authenticate` header: browsers must not open their
+/// native credential prompt, they must use the React login screen.
 async fn require_admin(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(admin) = state.admin.as_ref() else {
-        return next.run(request).await;
-    };
-    if request.uri().path() == "/api/health" {
-        return next.run(request).await;
+    if !state.credentials.is_configured().await {
+        return needs_setup_response();
     }
-    if authorized(request.headers(), admin) {
-        next.run(request).await
+    if let Some(token) = session_token(request.headers()) {
+        if state.sessions.valid(token).await {
+            return next.run(request).await;
+        }
+    }
+    json_error(StatusCode::UNAUTHORIZED, "authentication required")
+}
+
+fn validate_credentials(input: &CredentialsDto) -> Result<String, &'static str> {
+    let username = input.username.trim();
+    if username.is_empty() || username.len() > 64 {
+        return Err("username must be 1-64 characters");
+    }
+    if username.chars().any(|ch| ch.is_whitespace() || ch == ';') {
+        return Err("username may not contain whitespace or ';'");
+    }
+    if input.password.len() < 8 {
+        return Err("password must be at least 8 characters");
+    }
+    Ok(username.to_string())
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    for raw in headers.get_all(header::COOKIE).iter() {
+        let raw = raw.to_str().ok()?;
+        for part in raw.split(';') {
+            if let Some((name, value)) = part.trim().split_once('=') {
+                if name == SESSION_COOKIE {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn session_user(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
+    let token = session_token(headers)?;
+    if state.sessions.valid(token).await {
+        state.credentials.username().await
     } else {
-        challenge()
+        None
     }
 }
 
-fn authorized(headers: &HeaderMap, admin: &AdminAuth) -> bool {
-    let Some(value) = headers
-        .get(header::AUTHORIZATION)
+fn session_cookie(token: &str, headers: &HeaderMap) -> HeaderValue {
+    let mut value = format!(
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SECONDS}"
+    );
+    if is_secure(headers) {
+        value.push_str("; Secure");
+    }
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+fn clear_cookie(headers: &HeaderMap) -> HeaderValue {
+    let mut value = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    if is_secure(headers) {
+        value.push_str("; Secure");
+    }
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+fn is_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some(encoded) = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))
-    else {
-        return false;
-    };
-    let Ok(decoded) = BASE64_STANDARD.decode(encoded.trim()) else {
-        return false;
-    };
-    let Ok(decoded) = String::from_utf8(decoded) else {
-        return false;
-    };
-    let Some((user, password)) = decoded.split_once(':') else {
-        return false;
-    };
-    constant_time_eq(user, &admin.user) && constant_time_eq(password, &admin.password)
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
-/// Compare without an early exit. Not a substitute for TLS, but it keeps the
-/// password out of a timing side channel for free.
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= u32::from(x ^ y);
-    }
-    diff == 0
+fn json_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({ "error": error }))).into_response()
 }
 
-fn challenge() -> Response {
+fn needs_setup_response() -> Response {
     (
-        StatusCode::UNAUTHORIZED,
-        [(
-            header::WWW_AUTHENTICATE,
-            "Basic realm=\"nginz\", charset=\"UTF-8\"",
-        )],
-        "authentication required",
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "initial setup required", "needs_setup": true })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Method;
+    use nginz_stats::StatsStore;
+    use serde_json::Value;
+    use tokio::sync::mpsc;
+    use tower::util::ServiceExt;
+
+    use crate::CredentialStore;
+
+    const PASSWORD: &str = "correct-horse-battery";
+
+    fn test_app(dir: &std::path::Path) -> Router {
+        let credentials = Arc::new(
+            CredentialStore::load(dir.join("auth/admin.json")).expect("load credential store"),
+        );
+        let state = Arc::new(AppState::new(
+            dir.to_path_buf(),
+            "test".to_string(),
+            10_000,
+            Arc::new(StatsStore::new(16)),
+            mpsc::channel(8).0,
+            credentials,
+        ));
+        router(state, dir.join("web"))
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nginz-http-{name}-{}-{}",
+            std::process::id(),
+            nginz_stats::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(
+        method: Method,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(header::COOKIE, cookie);
+        }
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let body = body
+            .map(|value| Body::from(value.to_string()))
+            .unwrap_or_else(Body::empty);
+        builder.body(body).unwrap()
+    }
+
+    fn session_cookie_from(response: &Response) -> String {
+        response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn body_text(response: Response) -> String {
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn setup_is_required_before_data_is_exposed() {
+        let dir = temp_dir("setup-required");
+        let app = test_app(&dir);
+
+        let health = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/health", None, None))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let routes = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/routes", None, None))
+            .await
+            .unwrap();
+        assert_eq!(routes.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_text(routes).await.contains("initial setup required"));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn setup_login_and_logout_use_cookie_sessions() {
+        let dir = temp_dir("session-flow");
+        let app = test_app(&dir);
+        let credentials = json!({ "username": "admin", "password": PASSWORD });
+
+        let setup = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/setup",
+                None,
+                Some(credentials.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::CREATED);
+        assert!(setup
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("HttpOnly"));
+        let cookie = session_cookie_from(&setup);
+
+        let routes = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/routes", Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(routes.status(), StatusCode::OK);
+
+        let logout = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/logout", Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+        let denied = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/routes", Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(denied.headers().get(header::WWW_AUTHENTICATE).is_none());
+
+        let login = app
+            .clone()
+            .oneshot(request(Method::POST, "/api/login", None, Some(credentials)))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = session_cookie_from(&login);
+        let routes = app
+            .oneshot(request(Method::GET, "/api/routes", Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(routes.status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

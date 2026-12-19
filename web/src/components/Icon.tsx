@@ -21,6 +21,7 @@ export type IconName =
   | "arrow-down"
   | "search"
   | "chevron"
+  | "logout"
   | "pulse"
   | "link"
   | "layers";
@@ -125,6 +126,12 @@ const paths: Record<IconName, ReactNode> = {
     </>
   ),
   chevron: <path d="m9 6 6 6-6 6" />,
+  logout: (
+    <>
+      <path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4" />
+      <path d="M14 8l4 4-4 4M18 12H9" />
+    </>
+  ),
   pulse: <path d="M2 12h4l3-8 4 16 3-8h6" />,
   link: (
     <>

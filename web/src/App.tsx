@@ -5,6 +5,7 @@ import { Icon, type IconName } from "./components/Icon";
 import { LiveBadge } from "./components/LiveBadge";
 import { useTheme } from "./hooks/useTheme";
 import { formatNumber } from "./lib/format";
+import { AuthScreen } from "./pages/AuthScreen";
 import { ConfigPage } from "./pages/ConfigPage";
 import { Dashboard } from "./pages/Dashboard";
 import { LivePage } from "./pages/LivePage";
@@ -12,6 +13,7 @@ import { RoutesPage } from "./pages/RoutesPage";
 import { requestsPerSecond } from "./viewmodels/selectors";
 import { TelemetryProvider, useTelemetry } from "./viewmodels/TelemetryContext";
 import { useHealthViewModel } from "./viewmodels/useHealthViewModel";
+import { useSessionViewModel } from "./viewmodels/useSessionViewModel";
 
 type Page = "overview" | "live" | "routes" | "config";
 
@@ -27,17 +29,41 @@ function pageFromHash(): Page {
   return navigation.some((item) => item.id === hash) ? (hash as Page) : "overview";
 }
 
+function messageFrom(error: unknown): string {
+  return error instanceof Error ? error.message : "Could not reach nginz.";
+}
+
 export function App() {
+  const { session, isLoading, error, setup, login, logout } = useSessionViewModel();
+
+  if (isLoading) {
+    return (
+      <div className="boot-screen">
+        <span className="brand-mark">n</span>
+        <span>Loading nginz…</span>
+      </div>
+    );
+  }
+
+  if (session?.needs_setup) {
+    return <AuthScreen mode="setup" error={error ? messageFrom(error) : null} onSubmit={setup} />;
+  }
+
+  if (!session?.authenticated) {
+    return <AuthScreen mode="login" error={error ? messageFrom(error) : null} onSubmit={login} />;
+  }
+
   return (
     <TelemetryProvider>
-      <Console />
+      <Console onLogout={logout} />
     </TelemetryProvider>
   );
 }
 
-function Console() {
+function Console({ onLogout }: { onLogout: () => Promise<void> }) {
   const [page, setPage] = useState<Page>(pageFromHash);
   const [busy, setBusy] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const { theme, toggle } = useTheme();
   const { health } = useHealthViewModel();
   const { live, series } = useTelemetry();
@@ -63,6 +89,15 @@ function Console() {
       await queryClient.invalidateQueries();
     } finally {
       setBusy(false);
+    }
+  };
+
+  const signOut = async () => {
+    setLoggingOut(true);
+    try {
+      await onLogout();
+    } finally {
+      setLoggingOut(false);
     }
   };
 
@@ -126,6 +161,15 @@ function Console() {
               title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
             >
               <Icon name={theme === "dark" ? "sun" : "moon"} size={18} />
+            </button>
+            <button
+              className="icon-button"
+              onClick={() => void signOut()}
+              aria-label="Log out"
+              title="Log out"
+              disabled={loggingOut}
+            >
+              <Icon name="logout" size={18} />
             </button>
             <button className="button" onClick={() => void reconcile()} disabled={busy}>
               <Icon name="refresh" size={15} className={busy ? "spin" : undefined} />

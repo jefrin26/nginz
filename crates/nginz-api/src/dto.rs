@@ -189,3 +189,20 @@ pub struct ConfigDto {
 pub struct ReconcileResponse {
     pub queued: bool,
 }
+
+/// Credentials submitted by the first-run setup screen or the login screen.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CredentialsDto {
+    pub username: String,
+    pub password: String,
+}
+
+/// Public session state used by the React app to decide which screen to show.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionDto {
+    pub authenticated: bool,
+    pub needs_setup: bool,
+    pub username: Option<String>,
+}

@@ -8,12 +8,17 @@ license.workspace = true
 arc-swap = "1.9.5"
 axum = "0.8.9"
 base64 = "0.23.1"
+bcrypt = "0.17.0"
 futures = "0.3.34"
 nginz-domain = { version = "0.1.0", path = "../nginz-domain" }
 nginz-nginx = { version = "0.1.0", path = "../nginz-nginx" }
 nginz-stats = { version = "0.1.0", path = "../nginz-stats" }
+rand = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["fs", "trace", "compression-gzip"] }
 ts-rs = "12.0.1"
+
+[dev-dependencies]
+tower = { version = "0.5.2", features = ["util"] }

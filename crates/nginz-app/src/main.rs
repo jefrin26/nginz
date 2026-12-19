@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Context, Result};
 use nginz_api::dto::ApplyStatusDto;
-use nginz_api::{router, AdminAuth, AppState};
+use nginz_api::{router, AppState, CredentialStore};
 use nginz_domain::{build_discovery_with, console_hosts, Addresses};
 use nginz_nginx::{sha256_hex, Applier, ConsoleVhost};
 use nginz_podman::{ContainerSource, PodmanSource, StaticSource};
@@ -50,7 +50,6 @@ struct Config {
     stale_after_ms: u64,
     stats_capacity: usize,
     wait_for_apply: bool,
-    admin: Option<AdminAuth>,
     edge: EdgeConfig,
 }
 
@@ -80,11 +79,6 @@ impl Config {
         validate_upstream(&console_upstream)
             .context("NGINZ_CONSOLE_UPSTREAM must be <container>:<port>")?;
 
-        let admin = non_empty("NGINZ_ADMIN_PASSWORD").map(|password| AdminAuth {
-            user: non_empty("NGINZ_ADMIN_USER").unwrap_or_else(|| "admin".to_string()),
-            password,
-        });
-
         Ok(Self {
             config_dir: std::env::var("NGINZ_CONFIG_DIR")
                 .unwrap_or_else(|_| "/config".into())
@@ -106,7 +100,6 @@ impl Config {
             stale_after_ms: env_u64("NGINZ_STALE_MS", reconcile_ms.saturating_mul(4).max(10_000)),
             stats_capacity: env_u64("NGINZ_STATS_CAPACITY", 720) as usize,
             wait_for_apply: !matches!(source, SourceKind::Static),
-            admin,
             edge: EdgeConfig {
                 addresses,
                 console_tls,
@@ -176,9 +169,6 @@ async fn main() -> Result<()> {
     let (source, source_label) = build_source(&config)?;
     info!(source = %source_label, config_dir = %config.config_dir.display(), "starting nginz");
 
-    if config.admin.is_none() {
-        warn!("NGINZ_ADMIN_PASSWORD is empty: the admin console is unauthenticated");
-    }
     if config.edge.addresses.is_empty() {
         info!("NGINZ_ADDRESSES is empty: no console vhost, console only on its own port");
     } else {
@@ -194,13 +184,24 @@ async fn main() -> Result<()> {
 
     let stats = Arc::new(StatsStore::new(config.stats_capacity));
     let (reconcile_tx, reconcile_rx) = mpsc::channel(8);
+
+    let credential_path = config.config_dir.join("auth").join("admin.json");
+    let credentials =
+        Arc::new(CredentialStore::load(&credential_path).context("load admin credentials")?);
+    if !credentials.is_configured().await {
+        info!(
+            path = %credential_path.display(),
+            "admin password not configured: open the console to set it up"
+        );
+    }
+
     let state = Arc::new(AppState::new(
         config.config_dir.clone(),
         source_label,
         config.stale_after_ms,
         stats,
         reconcile_tx,
-        config.admin.clone(),
+        credentials,
     ));
 
     // Reconcile once before serving so the UI has data immediately.

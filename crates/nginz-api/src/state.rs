@@ -5,17 +5,35 @@
 //! only read. `published` is an `ArcSwap`, so readers always get a consistent
 //! snapshot without contending on a lock (the control-plane analogue of
 //! Traefik's atomic pointer swap).
+//!
+//! Admin credentials are different: they are written once from the first-run
+//! setup endpoint, stored as a bcrypt hash on the shared config volume, and
+//! read on every login. Sessions are random tokens kept only in memory.
 
 use arc_swap::ArcSwap;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use nginz_domain::Discovery;
 use nginz_stats::{now_ms, StatsStore};
-use std::path::PathBuf;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use crate::dto::{
     ApplyStatusDto, ConfigDto, HealthDto, RouteDto, RoutesResponse, SampleDto, StatsResponse,
 };
+
+pub const SESSION_COOKIE: &str = "nginz_session";
+pub const SESSION_TTL_SECONDS: u64 = 8 * 60 * 60;
 
 #[derive(Debug, Clone, Default)]
 pub struct Published {
@@ -34,25 +52,228 @@ pub struct AppState {
     pub source_label: String,
     pub stale_after_ms: u64,
     pub reconcile_tx: mpsc::Sender<()>,
-    pub admin: Option<AdminAuth>,
+    pub credentials: Arc<CredentialStore>,
+    pub sessions: Arc<SessionStore>,
     pub version: &'static str,
 }
 
-/// HTTP Basic credentials for the admin console. `None` on `AppState` means
-/// authentication is disabled (development only).
-#[derive(Clone)]
-pub struct AdminAuth {
-    pub user: String,
-    pub password: String,
+#[derive(Clone, Serialize, Deserialize)]
+struct CredentialFile {
+    username: String,
+    password_hash: String,
 }
 
-impl std::fmt::Debug for AdminAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdminAuth")
-            .field("user", &self.user)
-            .field("password", &"<redacted>")
+impl fmt::Debug for CredentialFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialFile")
+            .field("username", &self.username)
+            .field("password_hash", &"<redacted>")
             .finish()
     }
+}
+
+#[derive(Debug)]
+pub enum AuthError {
+    AlreadyConfigured,
+    Bcrypt(bcrypt::BcryptError),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyConfigured => write!(f, "admin credentials are already configured"),
+            Self::Bcrypt(error) => write!(f, "bcrypt: {error}"),
+            Self::Io(error) => write!(f, "io: {error}"),
+            Self::Json(error) => write!(f, "json: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+impl From<bcrypt::BcryptError> for AuthError {
+    fn from(error: bcrypt::BcryptError) -> Self {
+        Self::Bcrypt(error)
+    }
+}
+
+impl From<std::io::Error> for AuthError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for AuthError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+/// One-time admin credential persisted as a bcrypt hash on the config volume.
+/// The plaintext password exists only for the duration of the setup request.
+pub struct CredentialStore {
+    path: PathBuf,
+    current: RwLock<Option<CredentialFile>>,
+}
+
+impl fmt::Debug for CredentialStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CredentialStore {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, AuthError> {
+        let path = path.into();
+        let current = match fs::read_to_string(&path) {
+            Ok(raw) => Some(serde_json::from_str::<CredentialFile>(&raw)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            path,
+            current: RwLock::new(current),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub async fn is_configured(&self) -> bool {
+        self.current.read().await.is_some()
+    }
+
+    pub async fn username(&self) -> Option<String> {
+        self.current
+            .read()
+            .await
+            .as_ref()
+            .map(|cred| cred.username.clone())
+    }
+
+    /// Create the credential exactly once. The write lock makes concurrent
+    /// setup requests safe: only the first one reaches the disk write.
+    pub async fn setup(&self, username: String, password: String) -> Result<(), AuthError> {
+        let mut current = self.current.write().await;
+        if current.is_some() {
+            return Err(AuthError::AlreadyConfigured);
+        }
+        let hash = bcrypt::hash(password.as_bytes(), bcrypt::DEFAULT_COST)?;
+        let credential = CredentialFile {
+            username,
+            password_hash: hash,
+        };
+        self.write_file(&credential)?;
+        *current = Some(credential);
+        Ok(())
+    }
+
+    pub async fn verify(&self, username: &str, password: &str) -> bool {
+        let current = self.current.read().await;
+        let Some(credential) = current.as_ref() else {
+            return false;
+        };
+        constant_time_eq(username, &credential.username)
+            && bcrypt::verify(password.as_bytes(), &credential.password_hash).unwrap_or(false)
+    }
+
+    fn write_file(&self, credential: &CredentialFile) -> Result<(), AuthError> {
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+
+        #[cfg(unix)]
+        {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            builder.mode(0o700);
+            builder.create(parent)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)?;
+
+        let tmp = self.path.with_extension("json.tmp");
+        let mut file = {
+            #[cfg(unix)]
+            {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            }
+            #[cfg(not(unix))]
+            {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)?
+            }
+        };
+        serde_json::to_writer(&mut file, credential)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+/// Random, opaque session tokens. Tokens never leave the server except in an
+/// HttpOnly cookie; revoke-on-logout is a simple hash-map removal.
+pub struct SessionStore {
+    sessions: RwLock<HashMap<String, u64>>,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self {
+            sessions: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub async fn create(&self) -> String {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let token = BASE64_URL_SAFE_NO_PAD.encode(bytes);
+
+        let mut sessions = self.sessions.write().await;
+        let now = now_ms();
+        sessions.retain(|_, expires| *expires > now);
+        sessions.insert(token.clone(), now + SESSION_TTL_SECONDS * 1_000);
+        token
+    }
+
+    pub async fn valid(&self, token: &str) -> bool {
+        let mut sessions = self.sessions.write().await;
+        let now = now_ms();
+        sessions.retain(|_, expires| *expires > now);
+        sessions.contains_key(token)
+    }
+
+    pub async fn remove(&self, token: &str) {
+        self.sessions.write().await.remove(token);
+    }
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compare without an early exit. Not a substitute for TLS, but it keeps the
+/// username out of a timing side channel for free.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= u32::from(x ^ y);
+    }
+    diff == 0
 }
 
 impl AppState {
@@ -63,7 +284,7 @@ impl AppState {
         stale_after_ms: u64,
         stats: Arc<StatsStore>,
         reconcile_tx: mpsc::Sender<()>,
-        admin: Option<AdminAuth>,
+        credentials: Arc<CredentialStore>,
     ) -> Self {
         Self {
             published: ArcSwap::from_pointee(Published::default()),
@@ -73,7 +294,8 @@ impl AppState {
             source_label,
             stale_after_ms,
             reconcile_tx,
-            admin,
+            credentials,
+            sessions: Arc::new(SessionStore::new()),
             version: env!("CARGO_PKG_VERSION"),
         }
     }
@@ -158,5 +380,47 @@ impl AppState {
             Some(nginz_nginx::sha256_hex(&content))
         };
         ConfigDto { hash, content }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nginz-{name}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn credential_store_hashes_and_persists_without_plaintext() {
+        let dir = temp_dir("auth-store");
+        let path = dir.join("auth/admin.json");
+        let store = CredentialStore::load(&path).unwrap();
+        assert!(!store.is_configured().await);
+
+        store
+            .setup("admin".to_string(), "correct-horse-battery".to_string())
+            .await
+            .unwrap();
+
+        assert!(store.is_configured().await);
+        assert_eq!(store.username().await.as_deref(), Some("admin"));
+        assert!(store.verify("admin", "correct-horse-battery").await);
+        assert!(!store.verify("admin", "wrong-password").await);
+        assert!(!store.verify("other", "correct-horse-battery").await);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("correct-horse-battery"));
+        assert!(raw.contains("$2"));
+
+        let result = store
+            .setup("again".to_string(), "another-secret".to_string())
+            .await;
+        assert!(matches!(result, Err(AuthError::AlreadyConfigured)));
+
+        fs::remove_dir_all(dir).ok();
     }
 }

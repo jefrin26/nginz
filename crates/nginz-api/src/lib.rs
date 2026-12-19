@@ -9,4 +9,4 @@ pub mod state;
 mod http;
 
 pub use http::router;
-pub use state::{AdminAuth, AppState, Published};
+pub use state::{AppState, CredentialStore, Published};
