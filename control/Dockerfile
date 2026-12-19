@@ -14,13 +14,17 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY templates ./templates
 # The template is compiled in via include_str!, so templates/ must be present.
-RUN cargo build --release -p nginz-app
+# Keep the intermediate layer small: the final image only needs the binary,
+# not the whole Cargo target tree (which fills container storage on commit).
+RUN cargo build --release -p nginz-app \
+    && cp /src/target/release/nginz-app /usr/local/bin/nginz \
+    && cargo clean
 
 FROM docker.io/library/alpine:3.22
 RUN addgroup -g 10001 -S nginz \
     && adduser -u 10001 -S -G nginz -H -s /sbin/nologin nginz \
     && mkdir -p /config /app/web
-COPY --from=build /src/target/release/nginz-app /usr/local/bin/nginz
+COPY --from=build /usr/local/bin/nginz /usr/local/bin/nginz
 COPY --from=web /web/dist /app/web
 WORKDIR /app
 ENV NGINZ_WEB_DIR=/app/web
