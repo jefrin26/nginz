@@ -549,9 +549,9 @@ button { cursor: pointer; }
   border-radius: 50%;
   background: conic-gradient(var(--accent) var(--score), var(--surface-3) 0);
 }
-.score-ring-inner { display: flex; align-items: baseline; justify-content: center; width: 100%; height: 100%; border-radius: 50%; background: var(--surface); }
-.score-ring-inner strong { font: 600 24px "Space Grotesk", sans-serif; letter-spacing: -0.05em; }
-.score-ring-inner span { color: var(--muted); font-size: 11px; }
+.score-ring-inner { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; border-radius: 50%; background: var(--surface); }
+.score-ring-inner strong { font: 600 24px/1.1 "Space Grotesk", sans-serif; letter-spacing: -0.05em; }
+.score-ring-inner span { margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 1; }
 .health-title { display: block; font-size: 14px; font-weight: 600; }
 .health-hero p { margin: 4px 0 0; font-size: 11px; }
 .signal-list { display: flex; flex-direction: column; border-top: 1px solid var(--border); }
