@@ -8,6 +8,8 @@
 //!     `FAIL <sha256>`, with any nginx error on the following lines.
 //!   - Rust only ever *reads* `active/` and `status/`.
 
+pub mod templates;
+
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use nginz_domain::{group_routes, ConsoleTarget, Location, Route};
@@ -17,8 +19,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Compiled from `templates/dispatch.conf.j2` at build time so the control
-/// binary is self-contained.
-const TEMPLATE: &str = include_str!("../../../templates/dispatch.conf.j2");
+/// binary is self-contained, and used as the seed for the default saved template.
+pub const DEFAULT_TEMPLATE: &str = include_str!("../../../templates/dispatch.conf.j2");
 
 /// The admin console, served by nginx on the deployment's addresses. This is
 /// not a label-derived route: it is deployment configuration, so it never
@@ -77,32 +79,84 @@ fn host_pattern(host: &str) -> String {
         .unwrap_or_else(|| regex_escape(host))
 }
 
-/// Render all routes (and optionally the admin console) into one
-/// self-contained config fragment. One file keeps the swap atomic; routes
-/// sharing a `(port, host)` pair form a genuine virtual host.
-pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String, RenderError> {
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DispatchEntry {
+    pub pattern: String,
+    pub suffix: &'static str,
+    pub upstream_name: String,
+    pub upstream: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocationCtx {
+    pub path: String,
+    pub upstream: String,
+    pub container: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HostCtx {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub cert: Option<String>,
+    pub locations: Vec<LocationCtx>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RouteCtx<'a> {
+    pub id: &'a str,
+    pub container: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub upstream_port: u16,
+    pub path: &'a str,
+    pub tls: bool,
+    pub cert: Option<&'a str>,
+    pub upstream: &'a str,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConsoleTargetCtx<'a> {
+    pub host: &'a str,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ConsoleCtx<'a> {
+    pub names: &'a [String],
+    pub port: u16,
+    pub tls: bool,
+    pub cert: Option<&'a str>,
+    pub upstream: &'a str,
+    pub merged: Vec<ConsoleTargetCtx<'a>>,
+}
+
+/// Everything a saved template may reference. Built once per render so the
+/// built-in and user-created templates share the exact same context.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RenderContext<'a> {
+    pub dispatch: Vec<DispatchEntry>,
+    pub hosts: Vec<HostCtx>,
+    pub routes: Vec<RouteCtx<'a>>,
+    pub console: Option<ConsoleCtx<'a>>,
+}
+
+fn environment<'a>(body: &'a str) -> Result<Environment<'a>, RenderError> {
     let mut env = Environment::new();
     // A missing/typo'd variable must abort the render, never emit `server_name ;`
     env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.add_template("dispatch", TEMPLATE)?;
+    env.add_template("dispatch", body)?;
+    env.add_function("regex_escape", regex_escape);
+    env.add_function("host_pattern", host_pattern);
+    Ok(env)
+}
 
-    #[derive(serde::Serialize)]
-    struct Dispatch {
-        pattern: String,
-        suffix: &'static str,
-        upstream_name: String,
-        upstream: String,
-    }
-
-    #[derive(serde::Serialize)]
-    struct Ctx<'a> {
-        dispatch: &'a [Dispatch],
-    }
-
+/// Build the template context for a set of discovered routes and the console.
+/// The console is merged into hosts that a route already owns on the console's
+/// port so templates see one virtual host, not two conflicting server blocks.
+pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> RenderContext<'a> {
     let mut hosts = group_routes(routes);
-
-    // Merge the console into hosts that a route already owns on the console's
-    // port, so nginx sees one server block instead of two with the same pair.
     if let Some(console) = console {
         for host in &mut hosts {
             if console
@@ -128,7 +182,7 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
             } else {
                 "(?:/|\\?|$)"
             };
-            dispatch.push(Dispatch {
+            dispatch.push(DispatchEntry {
                 pattern: format!(
                     "{}\\|{}\\|{}",
                     host.port,
@@ -143,7 +197,7 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
     }
     if let Some(console) = console {
         for name in &console.names {
-            dispatch.push(Dispatch {
+            dispatch.push(DispatchEntry {
                 pattern: format!("{}\\|{}\\|", console.port, host_pattern(name)),
                 suffix: "",
                 upstream_name: format!("nginz_route_{}", dispatch.len()),
@@ -153,12 +207,75 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
     }
     dispatch.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()));
 
+    let ctx = RenderContext {
+        dispatch,
+        hosts: hosts
+            .iter()
+            .map(|host| HostCtx {
+                host: host.host.clone(),
+                port: host.port,
+                tls: host.tls,
+                cert: host.cert.clone(),
+                locations: host
+                    .locations
+                    .iter()
+                    .map(|loc| LocationCtx {
+                        path: loc.path.clone(),
+                        upstream: loc.upstream.clone(),
+                        container: loc.container.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        routes: routes
+            .iter()
+            .map(|route| RouteCtx {
+                id: &route.id,
+                container: &route.container,
+                host: &route.host,
+                port: route.port,
+                upstream_port: route.upstream_port,
+                path: &route.path,
+                tls: route.tls,
+                cert: route.cert.as_deref(),
+                upstream: &route.upstream,
+            })
+            .collect(),
+        console: console.map(|console| ConsoleCtx {
+            names: &console.names,
+            port: console.port,
+            tls: console.tls,
+            cert: console.cert.as_deref(),
+            upstream: &console.upstream,
+            merged: console
+                .merged
+                .iter()
+                .map(|target| ConsoleTargetCtx {
+                    host: &target.host,
+                    port: target.port,
+                })
+                .collect(),
+        }),
+    };
+    ctx
+}
+
+/// Render a saved (or built-in) template into one self-contained nginx config
+/// fragment. One file keeps the agent's swap atomic.
+pub fn render_template(
+    body: &str,
+    routes: &[Route],
+    console: Option<&ConsoleVhost>,
+) -> Result<String, RenderError> {
+    let ctx = context(routes, console);
+    let env = environment(body)?;
+
     let mut out = String::new();
     out.push_str("# nginz generated configuration - do not edit by hand\n");
     out.push_str(&format!(
         "# routes: {} in {} virtual host(s)\n",
         routes.len(),
-        hosts.len()
+        ctx.hosts.len()
     ));
     if let Some(console) = console {
         if !console.names.is_empty() {
@@ -178,10 +295,40 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
     }
     out.push('\n');
 
-    out.push_str(&env.get_template("dispatch")?.render(Serde(Ctx {
-        dispatch: &dispatch,
-    }))?);
+    out.push_str(&env.get_template("dispatch")?.render(Serde(&ctx))?);
     Ok(out)
+}
+
+/// Compile and dry-run a template against a representative sample context so
+/// syntax errors and typo'd variables are caught before the template is saved.
+/// Rendering is never applied to nginx — only `Applier::submit` can do that.
+pub fn validate_template(body: &str) -> Result<(), RenderError> {
+    let sample_route = Route {
+        id: "sample".into(),
+        container: "sample".into(),
+        host: "sample.example.com".into(),
+        port: 80,
+        upstream_port: 8080,
+        path: "/".into(),
+        tls: false,
+        cert: None,
+        upstream: "sample:8080".into(),
+    };
+    let sample_console = ConsoleVhost {
+        names: vec!["nginz.example.com".into()],
+        port: 80,
+        merged: vec![],
+        tls: false,
+        cert: None,
+        upstream: "nginz-control:8090".into(),
+    };
+    render_template(body, &[sample_route], Some(&sample_console))?;
+    Ok(())
+}
+
+/// Render using the compiled-in default template.
+pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String, RenderError> {
+    render_template(DEFAULT_TEMPLATE, routes, console)
 }
 
 /// Result of the last submission, as reported by the nginx-side agent.

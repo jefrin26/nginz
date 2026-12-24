@@ -2,9 +2,12 @@ import { useEffect, useState } from "react";
 import { Icon } from "../components/Icon";
 import { PageHeader } from "../components/PageHeader";
 import { useConfigViewModel } from "../viewmodels/useConfigViewModel";
+import { useTemplatesViewModel } from "../viewmodels/useTemplatesViewModel";
 
 export function ConfigPage() {
   const { config, isLoading, refetch } = useConfigViewModel();
+  const { templates } = useTemplatesViewModel();
+  const activeTemplate = templates?.templates.find((item) => item.id === templates.active);
   const [copied, setCopied] = useState(false);
   const lines = (config?.content ?? "").split("\n");
 
@@ -31,6 +34,7 @@ export function ConfigPage() {
         description="The exact configuration currently being served by nginx."
         aside={
           <div className="header-actions">
+            {activeTemplate && <span className="hash-pill mono">template: {activeTemplate.name}</span>}
             <span className="hash-pill mono">{config?.hash?.slice(0, 12) ?? "no hash"}</span>
             <button className="button button-subtle" onClick={() => void copy()} disabled={!config?.content}>
               <Icon name={copied ? "check" : "copy"} size={15} />

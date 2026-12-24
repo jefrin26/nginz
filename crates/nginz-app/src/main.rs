@@ -10,7 +10,8 @@ use anyhow::{bail, Context, Result};
 use nginz_api::dto::ApplyStatusDto;
 use nginz_api::{router, AppState, CredentialStore};
 use nginz_domain::{build_discovery_with, console_hosts, Addresses};
-use nginz_nginx::{sha256_hex, Applier, ConsoleVhost};
+use nginz_nginx::templates::TemplateStore;
+use nginz_nginx::{render_template, sha256_hex, Applier, ConsoleVhost};
 use nginz_podman::{ContainerSource, PodmanSource, StaticSource};
 use nginz_stats::{now_ms, Sample, StatsStore, StubStatusPoller};
 use std::net::SocketAddr;
@@ -175,6 +176,11 @@ async fn main() -> Result<()> {
 
     let applier = Applier::new(&config.config_dir);
     applier.ensure_dirs().context("create config directories")?;
+    let templates = Arc::new(TemplateStore::new(&config.config_dir));
+    templates
+        .init()
+        .await
+        .context("initialize template store")?;
 
     let stats = Arc::new(StatsStore::new(config.stats_capacity));
     let (reconcile_tx, reconcile_rx) = mpsc::channel(8);
@@ -196,6 +202,7 @@ async fn main() -> Result<()> {
         stats,
         reconcile_tx,
         credentials,
+        templates,
     ));
 
     // Reconcile once before serving so the UI has data immediately.
@@ -284,11 +291,19 @@ async fn reconcile_once(
         })
     };
 
-    let rendered = match nginz_nginx::render(&discovery.routes, console.as_ref()) {
+    let (active_template, template_body) = match state.templates.active() {
+        Ok(active) => (active.id, active.body),
+        Err(error) => {
+            warn!(%error, "load active template failed");
+            state.publish_source_error(format!("load active template: {error}"));
+            return;
+        }
+    };
+    let rendered = match render_template(&template_body, &discovery.routes, console.as_ref()) {
         Ok(rendered) => rendered,
         Err(error) => {
-            warn!(%error, "config render failed");
-            state.publish_source_error(error.to_string());
+            warn!(%error, template = %active_template, "config render failed");
+            state.publish_source_error(format!("template '{active_template}': {error}"));
             return;
         }
     };

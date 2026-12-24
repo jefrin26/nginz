@@ -40,10 +40,11 @@ while :; do
     cp "$ACTIVE" "$BACKUP" 2>/dev/null || : > "$BACKUP"
     cp "$CANDIDATE" "$ACTIVE"
 
-    if nginx -t -q >/tmp/nginz-test 2>&1; then
-        nginx -s reload >/tmp/nginz-test 2>&1 || true
+    if nginx -t -q >/tmp/nginz-test 2>&1 && nginx -s reload >/tmp/nginz-test 2>&1; then
         printf 'OK %s\n' "$hash" > "$RESULT.tmp"
     else
+        # A bad template must never leave active/nginz.conf claiming success.
+        cp "$BACKUP" "$ACTIVE"
         cp "$BACKUP" "$ACTIVE"
         {
             printf 'FAIL %s\n' "$hash"

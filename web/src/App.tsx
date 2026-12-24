@@ -10,18 +10,20 @@ import { ConfigPage } from "./pages/ConfigPage";
 import { Dashboard } from "./pages/Dashboard";
 import { LivePage } from "./pages/LivePage";
 import { RoutesPage } from "./pages/RoutesPage";
+import { TemplatesPage } from "./pages/TemplatesPage";
 import { requestsPerSecond } from "./viewmodels/selectors";
 import { TelemetryProvider, useTelemetry } from "./viewmodels/TelemetryContext";
 import { useHealthViewModel } from "./viewmodels/useHealthViewModel";
 import { useSessionViewModel } from "./viewmodels/useSessionViewModel";
 
-type Page = "overview" | "live" | "routes" | "config";
+type Page = "overview" | "live" | "routes" | "config" | "templates";
 
 const navigation: { id: Page; label: string; icon: IconName }[] = [
   { id: "overview", label: "Overview", icon: "overview" },
   { id: "live", label: "Live monitor", icon: "activity" },
   { id: "routes", label: "Routes", icon: "routes" },
   { id: "config", label: "Configuration", icon: "settings" },
+  { id: "templates", label: "Templates", icon: "layers" },
 ];
 
 function pageFromHash(): Page {
@@ -183,6 +185,7 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
           {page === "live" && <LivePage />}
           {page === "routes" && <RoutesPage />}
           {page === "config" && <ConfigPage />}
+          {page === "templates" && <TemplatesPage />}
         </main>
       </div>
     </div>

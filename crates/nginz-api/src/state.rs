@@ -14,6 +14,7 @@ use arc_swap::ArcSwap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nginz_domain::Discovery;
+use nginz_nginx::templates::TemplateStore;
 use nginz_stats::{now_ms, StatsStore};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -54,6 +55,7 @@ pub struct AppState {
     pub reconcile_tx: mpsc::Sender<()>,
     pub credentials: Arc<CredentialStore>,
     pub sessions: Arc<SessionStore>,
+    pub templates: Arc<TemplateStore>,
     pub version: &'static str,
 }
 
@@ -285,6 +287,7 @@ impl AppState {
         stats: Arc<StatsStore>,
         reconcile_tx: mpsc::Sender<()>,
         credentials: Arc<CredentialStore>,
+        templates: Arc<TemplateStore>,
     ) -> Self {
         Self {
             published: ArcSwap::from_pointee(Published::default()),
@@ -296,6 +299,7 @@ impl AppState {
             reconcile_tx,
             credentials,
             sessions: Arc::new(SessionStore::new()),
+            templates,
             version: env!("CARGO_PKG_VERSION"),
         }
     }

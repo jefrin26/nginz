@@ -246,6 +246,28 @@ tunnel). To reset a forgotten password, delete `/config/auth/admin.json` in
 the control container and restart it; the setup screen returns. Sessions are
 in-memory and are revoked on restart.
 
+### Templates
+
+The **Templates** page lets an authenticated admin create, edit, duplicate,
+delete and activate Minijinja templates that render the complete nginx config
+fragment. A dropdown lists every saved template and marks the active one; the
+Configuration page shows which template produced the active snapshot.
+
+Saved templates live at `/config/templates/<id>.json` (`{ "name", "body" }`)
+and `/config/active.template` holds the active id, both on the shared config
+volume. On first start, the compiled-in `templates/dispatch.conf.j2` is seeded
+as the `default` template. Templates are validated in two stages: Minijinja
+compiles and dry-runs them against a sample context before saving or
+activating, and `nginx -t` in the nginx container validates the rendered
+result before reload. An invalid template never replaces the running config.
+
+Available template variables: `dispatch` (sorted `{pattern, suffix,
+upstream_name, upstream}` entries), `hosts` (virtual hosts with `locations`),
+`routes` (validated label routes), and `console` (console vhost or null), plus
+`regex_escape()` and `host_pattern()` helper functions. Undefined variables
+abort rendering. Because a template can emit any nginx directive, template
+management is admin-only configuration authority.
+
 ### As systemd units (Quadlet)
 
 ```sh
@@ -344,19 +366,18 @@ network totals from the Podman API, sampled into a bounded in-memory ring and
 pushed over SSE. Sparklines are hand-rolled SVG; there is no chart library.
 
 Not in v1: ACME, per-route traffic breakdown (needs access-log parsing),
-middlewares, multi-instance HA, a manual route editor, a raw config editor,
-Kubernetes.
+middlewares, multi-instance HA, a manual route editor, Kubernetes.
 
 ## Repository layout
 
 ```
 crates/nginz-domain     pure rules: labels → validated routes
 crates/nginz-podman     ContainerSource: Podman socket + static fixture
-crates/nginz-nginx      template rendering, inbox/status protocol
+crates/nginz-nginx      template rendering + saved templates, inbox/status protocol
 crates/nginz-stats      stub_status parsing, sample ring buffer
 crates/nginz-api        DTOs, app state, axum router, SSE + admin auth
 crates/nginz-app        binary: config, reconcile + stats loops, serve
-templates/              per-virtual-host nginx templates (compiled in)
+templates/              compiled-in default nginx template (seeded on first start)
 nginx/                  nginx image: nginx.conf, entrypoint, reload agent
 control/                control-plane image (Rust + built React app)
 web/                    React admin console (Vite + TS + TanStack Query)

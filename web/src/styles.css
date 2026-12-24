@@ -652,6 +652,46 @@ tbody tr:last-child td { border-bottom: 0; }
 .code-line { display: flex; padding: 0 18px; color: var(--text-secondary); font: 11px/1.75 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; white-space: pre; }
 .line-number { width: 32px; flex: none; margin-right: 16px; padding-right: 10px; border-right: 1px solid var(--border); color: var(--subtle); text-align: right; user-select: none; }
 
+/* ---------- templates ---------- */
+.button-danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
+.button-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 22%, transparent); }
+.form-field { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+.form-field label { color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+.form-input, .form-select {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+}
+.form-select { width: auto; min-width: 240px; }
+.form-input:focus, .form-select:focus, .template-editor:focus { border-color: var(--accent); outline: none; }
+.template-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.template-editor {
+  display: block;
+  width: 100%;
+  min-height: 360px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--code-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.7;
+  resize: vertical;
+  tab-size: 4;
+}
+.template-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.template-help { padding: 12px 16px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text-secondary); font-size: 12px; }
+.template-help p { margin: 5px 0; }
+.template-help code { color: var(--accent); font-size: 11px; }
+.banner { display: flex; flex-direction: column; gap: 4px; padding: 10px 14px; margin-top: 14px; border: 1px solid var(--border); border-radius: 9px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.banner-ok { border-color: color-mix(in srgb, var(--success) 40%, var(--border)); background: color-mix(in srgb, var(--success) 10%, transparent); color: var(--text); }
+.banner-error { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--text); }
+.banner .mono { font-size: 11px; color: var(--danger); }
+
 /* ---------- responsive ---------- */
 @media (max-width: 1180px) {
   .app-shell { grid-template-columns: 218px minmax(0, 1fr); }

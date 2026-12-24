@@ -206,3 +206,82 @@ pub struct SessionDto {
     pub needs_setup: bool,
     pub username: Option<String>,
 }
+
+/// Summary of a saved config template (no body, for list/dropdown views).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TemplateSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub hash: String,
+    #[ts(type = "number")]
+    pub lines: usize,
+    #[ts(type = "number | null")]
+    pub updated_ms: Option<u64>,
+}
+
+/// A saved config template including its Minijinja body.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TemplateDto {
+    pub id: String,
+    pub name: String,
+    pub body: String,
+    pub hash: String,
+    #[ts(type = "number")]
+    pub lines: usize,
+    #[ts(type = "number | null")]
+    pub updated_ms: Option<u64>,
+}
+
+impl From<nginz_nginx::templates::TemplateRecord> for TemplateDto {
+    fn from(record: nginz_nginx::templates::TemplateRecord) -> Self {
+        Self {
+            id: record.id,
+            name: record.name,
+            body: record.body,
+            hash: record.hash,
+            lines: record.lines,
+            updated_ms: record.updated_ms,
+        }
+    }
+}
+
+impl From<&TemplateDto> for TemplateSummaryDto {
+    fn from(template: &TemplateDto) -> Self {
+        Self {
+            id: template.id.clone(),
+            name: template.name.clone(),
+            hash: template.hash.clone(),
+            lines: template.lines,
+            updated_ms: template.updated_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TemplatesResponse {
+    pub active: String,
+    pub templates: Vec<TemplateSummaryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateTemplateDto {
+    pub name: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateTemplateDto {
+    pub name: Option<String>,
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ValidateTemplateDto {
+    pub body: String,
+}

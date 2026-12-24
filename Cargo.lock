@@ -902,8 +902,10 @@ dependencies = [
  "minijinja",
  "nginz-domain",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

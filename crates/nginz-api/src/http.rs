@@ -7,7 +7,7 @@
 //! HTTP Basic auth, so browsers never show a native credential prompt. The
 //! admin password is stored only as a bcrypt hash in the shared config volume.
 
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,10 +24,12 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::dto::{
-    ApplyStatusDto, ConfigDto, CredentialsDto, HealthDto, ReconcileResponse, RoutesResponse,
-    SessionDto, StatsResponse,
+    ApplyStatusDto, ConfigDto, CreateTemplateDto, CredentialsDto, HealthDto, ReconcileResponse,
+    RoutesResponse, SessionDto, StatsResponse, TemplateDto, TemplateSummaryDto, TemplatesResponse,
+    UpdateTemplateDto, ValidateTemplateDto,
 };
 use crate::state::{AppState, AuthError, SESSION_COOKIE, SESSION_TTL_SECONDS};
+use nginz_nginx::templates::{TemplateError, TemplateStore};
 
 pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     let public = Router::new()
@@ -44,6 +46,16 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/stats/stream", get(stats_stream))
         .route("/api/config", get(config))
         .route("/api/reconcile", post(reconcile))
+        .route("/api/templates", get(templates_list).post(templates_create))
+        .route("/api/templates/builtin", get(template_builtin))
+        .route("/api/templates/validate", post(template_validate))
+        .route(
+            "/api/templates/{id}",
+            get(template_get)
+                .put(template_update)
+                .delete(template_delete),
+        )
+        .route("/api/templates/{id}/activate", post(template_activate))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
 
     let index = web_dir.join("index.html");
@@ -190,6 +202,110 @@ async fn reconcile(State(state): State<Arc<AppState>>) -> Json<ReconcileResponse
     Json(ReconcileResponse { queued })
 }
 
+async fn templates_list(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<TemplatesResponse>, Response> {
+    templates_response(&state.templates)
+        .map(Json)
+        .map_err(template_error)
+}
+
+async fn template_builtin(State(state): State<Arc<AppState>>) -> Json<TemplateDto> {
+    Json(TemplateDto::from(state.templates.builtin()))
+}
+
+async fn template_validate(Json(input): Json<ValidateTemplateDto>) -> Response {
+    match nginz_nginx::validate_template(&input.body) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
+async fn template_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TemplateDto>, Response> {
+    state
+        .templates
+        .get(&id)
+        .map(TemplateDto::from)
+        .map(Json)
+        .map_err(template_error)
+}
+
+async fn templates_create(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<CreateTemplateDto>,
+) -> Result<(StatusCode, Json<TemplateDto>), Response> {
+    let record = state
+        .templates
+        .create(&input.name, &input.body)
+        .await
+        .map_err(template_error)?;
+    Ok((StatusCode::CREATED, Json(TemplateDto::from(record))))
+}
+
+async fn template_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateTemplateDto>,
+) -> Result<Json<TemplateDto>, Response> {
+    let was_active = id == state.templates.active_id();
+    let record = state
+        .templates
+        .update(&id, input.name.as_deref(), input.body.as_deref())
+        .await
+        .map_err(template_error)?;
+    if was_active {
+        let _ = state.reconcile_tx.send(()).await;
+    }
+    Ok(Json(TemplateDto::from(record)))
+}
+
+async fn template_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Response> {
+    state.templates.delete(&id).await.map_err(template_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn template_activate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<TemplatesResponse>, Response> {
+    state
+        .templates
+        .activate(&id)
+        .await
+        .map_err(template_error)?;
+    let body = templates_response(&state.templates).map_err(template_error)?;
+    let _ = state.reconcile_tx.send(()).await;
+    Ok(Json(body))
+}
+
+fn templates_response(store: &TemplateStore) -> Result<TemplatesResponse, TemplateError> {
+    let templates: Vec<TemplateDto> = store.list()?.into_iter().map(TemplateDto::from).collect();
+    Ok(TemplatesResponse {
+        active: store.active_id(),
+        templates: templates.iter().map(TemplateSummaryDto::from).collect(),
+    })
+}
+
+fn template_error(error: TemplateError) -> Response {
+    match error {
+        TemplateError::NotFound(_) => json_error(StatusCode::NOT_FOUND, &error.to_string()),
+        TemplateError::AlreadyExists(_) => json_error(StatusCode::CONFLICT, &error.to_string()),
+        TemplateError::Invalid(_) | TemplateError::Render(_) => {
+            json_error(StatusCode::BAD_REQUEST, &error.to_string())
+        }
+        error => {
+            eprintln!("nginz: template storage failed: {error}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "template storage error")
+        }
+    }
+}
+
 async fn stats_stream(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -313,10 +429,12 @@ mod tests {
 
     const PASSWORD: &str = "correct-horse-battery";
 
-    fn test_app(dir: &std::path::Path) -> Router {
+    async fn test_app(dir: &std::path::Path) -> Router {
         let credentials = Arc::new(
             CredentialStore::load(dir.join("auth/admin.json")).expect("load credential store"),
         );
+        let templates = Arc::new(TemplateStore::new(dir));
+        templates.init().await.unwrap();
         let state = Arc::new(AppState::new(
             dir.to_path_buf(),
             "test".to_string(),
@@ -324,6 +442,7 @@ mod tests {
             Arc::new(StatsStore::new(16)),
             mpsc::channel(8).0,
             credentials,
+            templates,
         ));
         router(state, dir.join("web"))
     }
@@ -378,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn setup_is_required_before_data_is_exposed() {
         let dir = temp_dir("setup-required");
-        let app = test_app(&dir);
+        let app = test_app(&dir).await;
 
         let health = app
             .clone()
@@ -401,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn setup_login_and_logout_use_cookie_sessions() {
         let dir = temp_dir("session-flow");
-        let app = test_app(&dir);
+        let app = test_app(&dir).await;
         let credentials = json!({ "username": "admin", "password": PASSWORD });
 
         let setup = app
@@ -458,6 +577,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(routes.status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn templates_are_protected_and_validated() {
+        let dir = temp_dir("templates");
+        let app = test_app(&dir).await;
+
+        let setup = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/setup",
+                None,
+                Some(json!({ "username": "admin", "password": PASSWORD })),
+            ))
+            .await
+            .unwrap();
+        let cookie = session_cookie_from(&setup);
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/templates", None, None))
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let list = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/templates", Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = body_text(list).await;
+        assert!(body.contains("\"active\":\"default\""));
+
+        let bad = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/templates",
+                Some(&cookie),
+                Some(json!({ "name": "Broken", "body": "{{ missing_variable }}" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let created = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/templates",
+                Some(&cookie),
+                Some(json!({ "name": "Custom", "body": "# {{ dispatch | length }} upstreams\n" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert!(body_text(created).await.contains("\"id\":\"custom\""));
+
+        let activated = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/templates/custom/activate",
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(activated.status(), StatusCode::OK);
+        assert!(body_text(activated).await.contains("\"active\":\"custom\""));
+
+        let delete_active = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                "/api/templates/custom",
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(delete_active.status(), StatusCode::BAD_REQUEST);
 
         std::fs::remove_dir_all(dir).ok();
     }
