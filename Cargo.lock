@@ -906,6 +906,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "ts-rs",
 ]
 
 [[package]]

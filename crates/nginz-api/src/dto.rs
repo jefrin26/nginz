@@ -3,6 +3,7 @@
 //! bindings are generated from them (`ts-rs`), so the UI cannot drift.
 
 use nginz_domain::{ContainerStat, Issue, Route};
+use nginz_nginx::spec::{TemplateSource, TemplateSpec};
 use nginz_stats::{NginxStats, Sample};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -218,6 +219,7 @@ pub struct TemplateSummaryDto {
     pub lines: usize,
     #[ts(type = "number | null")]
     pub updated_ms: Option<u64>,
+    pub source: TemplateSourceDto,
 }
 
 /// A saved config template including its Minijinja body.
@@ -232,6 +234,25 @@ pub struct TemplateDto {
     pub lines: usize,
     #[ts(type = "number | null")]
     pub updated_ms: Option<u64>,
+    pub source: TemplateSourceDto,
+    pub spec: Option<TemplateSpec>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateSourceDto {
+    Script,
+    Gui,
+}
+
+impl From<TemplateSource> for TemplateSourceDto {
+    fn from(source: TemplateSource) -> Self {
+        match source {
+            TemplateSource::Script => Self::Script,
+            TemplateSource::Gui => Self::Gui,
+        }
+    }
 }
 
 impl From<nginz_nginx::templates::TemplateRecord> for TemplateDto {
@@ -243,6 +264,8 @@ impl From<nginz_nginx::templates::TemplateRecord> for TemplateDto {
             hash: record.hash,
             lines: record.lines,
             updated_ms: record.updated_ms,
+            source: record.source.into(),
+            spec: record.spec,
         }
     }
 }
@@ -255,6 +278,7 @@ impl From<&TemplateDto> for TemplateSummaryDto {
             hash: template.hash.clone(),
             lines: template.lines,
             updated_ms: template.updated_ms,
+            source: template.source,
         }
     }
 }
@@ -270,18 +294,36 @@ pub struct TemplatesResponse {
 #[ts(export)]
 pub struct CreateTemplateDto {
     pub name: String,
-    pub body: String,
+    #[ts(optional)]
+    pub body: Option<String>,
+    #[ts(optional)]
+    pub spec: Option<TemplateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpdateTemplateDto {
     pub name: Option<String>,
+    #[ts(optional)]
     pub body: Option<String>,
+    #[ts(optional)]
+    pub spec: Option<TemplateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ValidateTemplateDto {
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PreviewTemplateDto {
+    pub spec: TemplateSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TemplatePreviewDto {
     pub body: String,
 }

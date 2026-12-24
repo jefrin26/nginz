@@ -8,6 +8,7 @@
 //!     `FAIL <sha256>`, with any nginx error on the following lines.
 //!   - Rust only ever *reads* `active/` and `status/`.
 
+pub mod spec;
 pub mod templates;
 
 use minijinja::value::Serde;

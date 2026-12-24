@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api/client";
 import { Icon } from "../components/Icon";
 import { PageHeader } from "../components/PageHeader";
+import { TemplateWizard } from "./TemplateWizard";
 import { useStatusViewModel } from "../viewmodels/useStatusViewModel";
 import { useTemplatesViewModel } from "../viewmodels/useTemplatesViewModel";
 
@@ -29,12 +30,28 @@ export function TemplatesPage() {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [showHelp, setShowHelp] = useState(false);
+  const [guiBuilder, setGuiBuilder] = useState(false);
 
   const list = templates?.templates ?? [];
   const active = templates?.active ?? "default";
   const selected = list.find((item) => item.id === selectedId) ?? null;
   const dirty = name !== original.name || body !== original.body;
   const canDelete = !creating && selectedId !== active && list.length > 1;
+
+  if (guiBuilder) {
+    return (
+      <TemplateWizard
+        create={create}
+        onCreated={(id) => {
+          setGuiBuilder(false);
+          setCreating(false);
+          setSelectedId(id);
+          void refetch();
+        }}
+        onCancel={() => setGuiBuilder(false)}
+      />
+    );
+  }
 
   const loadTemplate = async (id: string) => {
     setBusy(true);
@@ -217,6 +234,9 @@ export function TemplatesPage() {
             <Icon name="layers" size={15} />
             New template
           </button>
+          <button className="button" onClick={() => setGuiBuilder(true)} disabled={busy}>
+            GUI builder
+          </button>
           <button
             className="button button-subtle"
             onClick={() => void useBuiltinDefault()}
@@ -268,6 +288,9 @@ export function TemplatesPage() {
               Full nginx config fragment. Rendered with the current routes and console context,
               then checked by Minijinja and nginx -t before going live.
             </p>
+            {!creating && selected?.source === "gui" && (
+              <p className="banner banner-ok">GUI-owned config. Editing this script will switch it to script mode.</p>
+            )}
           </div>
           <button
             className="button button-subtle"

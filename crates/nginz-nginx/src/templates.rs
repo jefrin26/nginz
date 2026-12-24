@@ -8,6 +8,7 @@
 //! dry-run with [`crate::validate_template`] before it is persisted or
 //! activated, and nginx still gets the final say with `nginx -t`.
 
+use crate::spec::{compile_spec, TemplateSource, TemplateSpec};
 use crate::{sha256_hex, validate_template, DEFAULT_TEMPLATE};
 use nginz_domain::validate_slug;
 use std::fs;
@@ -40,9 +41,13 @@ pub enum TemplateError {
 struct TemplateFile {
     name: String,
     body: String,
+    #[serde(default)]
+    source: TemplateSource,
+    #[serde(default)]
+    spec: Option<TemplateSpec>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TemplateRecord {
     pub id: String,
     pub name: String,
@@ -50,6 +55,8 @@ pub struct TemplateRecord {
     pub hash: String,
     pub lines: usize,
     pub updated_ms: Option<u64>,
+    pub source: TemplateSource,
+    pub spec: Option<TemplateSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +102,8 @@ impl TemplateStore {
                 &TemplateFile {
                     name: "Default".into(),
                     body: DEFAULT_TEMPLATE.into(),
+                    source: TemplateSource::Script,
+                    spec: None,
                 },
             )?;
         }
@@ -150,6 +159,8 @@ impl TemplateStore {
             hash: sha256_hex(DEFAULT_TEMPLATE),
             lines: DEFAULT_TEMPLATE.lines().count(),
             updated_ms: None,
+            source: TemplateSource::Script,
+            spec: None,
         }
     }
 
@@ -185,10 +196,26 @@ impl TemplateStore {
         self.read(id)
     }
 
-    pub async fn create(&self, name: &str, body: &str) -> Result<TemplateRecord, TemplateError> {
+    /// Create a template either from a structured GUI spec or a raw Minijinja
+    /// body. A spec always wins and produces the saved body via `compile_spec`.
+    pub async fn create(
+        &self,
+        name: &str,
+        body: Option<&str>,
+        spec: Option<&TemplateSpec>,
+    ) -> Result<TemplateRecord, TemplateError> {
         let id = slugify(name)?;
-        validate_name(name, body)?;
-        validate_template(body)?;
+        let (body, source, stored_spec) = match spec {
+            Some(spec) => (compile_spec(spec)?, TemplateSource::Gui, Some(spec.clone())),
+            None => (
+                body.ok_or_else(|| TemplateError::Invalid("body or spec is required".into()))?
+                    .to_string(),
+                TemplateSource::Script,
+                None,
+            ),
+        };
+        validate_name(name, &body)?;
+        validate_template(&body)?;
 
         let _guard = self.lock.lock().await;
         let path = self.path(&id)?;
@@ -199,33 +226,49 @@ impl TemplateStore {
             &path,
             &TemplateFile {
                 name: name.trim().to_string(),
-                body: body.to_string(),
+                body,
+                source,
+                spec: stored_spec,
             },
         )?;
         self.read(&id)
     }
 
+    /// Update a template's name, spec (GUI save) or body (script edit).
+    /// Supplying a body converts the template to script ownership and clears
+    /// its spec, because manual script edits cannot be represented in the GUI.
     pub async fn update(
         &self,
         id: &str,
         name: Option<&str>,
         body: Option<&str>,
+        spec: Option<&TemplateSpec>,
     ) -> Result<TemplateRecord, TemplateError> {
         let _guard = self.lock.lock().await;
         let mut current = self.read(id)?;
         let name = name.unwrap_or(&current.name);
-        let body = body.unwrap_or(&current.body);
-        validate_name(name, body)?;
-        if body != current.body {
-            validate_template(body)?;
+        let (new_body, new_source, new_spec) = match spec {
+            Some(spec) => (compile_spec(spec)?, TemplateSource::Gui, Some(spec.clone())),
+            None => match body {
+                Some(body) => (body.to_string(), TemplateSource::Script, None),
+                None => (current.body.clone(), current.source, current.spec.clone()),
+            },
+        };
+        validate_name(name, &new_body)?;
+        if new_body != current.body {
+            validate_template(&new_body)?;
         }
         current.name = name.trim().to_string();
-        current.body = body.to_string();
+        current.body = new_body;
+        current.source = new_source;
+        current.spec = new_spec;
         atomic_write(
             &self.path(id)?,
             &TemplateFile {
                 name: current.name.clone(),
                 body: current.body.clone(),
+                source: current.source,
+                spec: current.spec.clone(),
             },
         )?;
         self.read(id)
@@ -275,6 +318,8 @@ fn record(id: &str, file: TemplateFile, path: &Path) -> TemplateRecord {
         lines: file.body.lines().count(),
         body: file.body,
         updated_ms,
+        source: file.source,
+        spec: file.spec,
     }
 }
 
@@ -365,7 +410,8 @@ mod tests {
         let created = store
             .create(
                 "My Custom",
-                "{% for r in routes %}# {{ r.host }}\n{% endfor %}",
+                Some("{% for r in routes %}# {{ r.host }}\n{% endfor %}"),
+                None,
             )
             .await
             .unwrap();
@@ -388,10 +434,16 @@ mod tests {
         let (dir, store) = store("invalid");
         store.init().await.unwrap();
 
-        assert!(store.create("Bad", "{{ does_not_exist }}").await.is_err());
-        assert!(store.create("Bad", "{% if %}").await.is_err());
-        assert!(store.create("", "ok").await.is_err());
-        assert!(store.create(&"x".repeat(65), "ok").await.is_err());
+        assert!(store
+            .create("Bad", Some("{{ does_not_exist }}"), None)
+            .await
+            .is_err());
+        assert!(store.create("Bad", Some("{% if %}"), None).await.is_err());
+        assert!(store.create("", Some("ok"), None).await.is_err());
+        assert!(store
+            .create(&"x".repeat(65), Some("ok"), None)
+            .await
+            .is_err());
         assert!(store.path("../active.template").is_err());
         assert!(store.get("../active.template").is_err());
         assert!(store.get("missing").is_err());

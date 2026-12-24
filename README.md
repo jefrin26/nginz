@@ -253,6 +253,13 @@ delete and activate Minijinja templates that render the complete nginx config
 fragment. A dropdown lists every saved template and marks the active one; the
 Configuration page shows which template produced the active snapshot.
 
+New configurations can be created with either the **Script editor** or the
+guided **GUI builder**. The builder walks through basics, upstream pools,
+virtual hosts, locations, security, performance and a final review before
+creating the config. GUI templates retain their structured specification and
+generated script; editing the script intentionally converts the template to
+script-owned so manual changes are never overwritten by later GUI edits.
+
 Saved templates live at `/config/templates/<id>.json` (`{ "name", "body" }`)
 and `/config/active.template` holds the active id, both on the shared config
 volume. On first start, the compiled-in `templates/dispatch.conf.j2` is seeded

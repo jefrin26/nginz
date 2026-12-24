@@ -24,9 +24,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::dto::{
-    ApplyStatusDto, ConfigDto, CreateTemplateDto, CredentialsDto, HealthDto, ReconcileResponse,
-    RoutesResponse, SessionDto, StatsResponse, TemplateDto, TemplateSummaryDto, TemplatesResponse,
-    UpdateTemplateDto, ValidateTemplateDto,
+    ApplyStatusDto, ConfigDto, CreateTemplateDto, CredentialsDto, HealthDto, PreviewTemplateDto,
+    ReconcileResponse, RoutesResponse, SessionDto, StatsResponse, TemplateDto, TemplatePreviewDto,
+    TemplateSummaryDto, TemplatesResponse, UpdateTemplateDto, ValidateTemplateDto,
 };
 use crate::state::{AppState, AuthError, SESSION_COOKIE, SESSION_TTL_SECONDS};
 use nginz_nginx::templates::{TemplateError, TemplateStore};
@@ -49,6 +49,7 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/templates", get(templates_list).post(templates_create))
         .route("/api/templates/builtin", get(template_builtin))
         .route("/api/templates/validate", post(template_validate))
+        .route("/api/templates/preview", post(template_preview))
         .route(
             "/api/templates/{id}",
             get(template_get)
@@ -221,6 +222,13 @@ async fn template_validate(Json(input): Json<ValidateTemplateDto>) -> Response {
     }
 }
 
+async fn template_preview(Json(input): Json<PreviewTemplateDto>) -> Response {
+    match nginz_nginx::spec::compile_spec(&input.spec) {
+        Ok(body) => Json(TemplatePreviewDto { body }).into_response(),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    }
+}
+
 async fn template_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -239,7 +247,7 @@ async fn templates_create(
 ) -> Result<(StatusCode, Json<TemplateDto>), Response> {
     let record = state
         .templates
-        .create(&input.name, &input.body)
+        .create(&input.name, input.body.as_deref(), input.spec.as_ref())
         .await
         .map_err(template_error)?;
     Ok((StatusCode::CREATED, Json(TemplateDto::from(record))))
@@ -253,7 +261,12 @@ async fn template_update(
     let was_active = id == state.templates.active_id();
     let record = state
         .templates
-        .update(&id, input.name.as_deref(), input.body.as_deref())
+        .update(
+            &id,
+            input.name.as_deref(),
+            input.body.as_deref(),
+            input.spec.as_ref(),
+        )
         .await
         .map_err(template_error)?;
     if was_active {

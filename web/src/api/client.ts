@@ -7,6 +7,8 @@ import type { RoutesResponse } from "../bindings/RoutesResponse";
 import type { SessionDto } from "../bindings/SessionDto";
 import type { StatsResponse } from "../bindings/StatsResponse";
 import type { TemplateDto } from "../bindings/TemplateDto";
+import type { TemplatePreviewDto } from "../bindings/TemplatePreviewDto";
+import type { TemplateSpec } from "../bindings/TemplateSpec";
 import type { TemplatesResponse } from "../bindings/TemplatesResponse";
 import type { UpdateTemplateDto } from "../bindings/UpdateTemplateDto";
 import type { ValidateTemplateDto } from "../bindings/ValidateTemplateDto";
@@ -101,4 +103,6 @@ export const api = {
     });
     if (!response.ok) await fail(response);
   },
+  previewTemplate: (spec: TemplateSpec) =>
+    sendJson<TemplatePreviewDto>("POST", "/api/templates/preview", { spec }),
 };
