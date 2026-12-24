@@ -144,21 +144,15 @@ fn validate_upstream(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_source(config: &Config) -> Result<(Arc<dyn ContainerSource>, String)> {
+async fn build_source(config: &Config) -> Result<(Arc<dyn ContainerSource>, String)> {
     match config.source {
         SourceKind::Static => Ok((Arc::new(StaticSource), "static".to_string())),
-        SourceKind::Podman => {
+        SourceKind::Podman | SourceKind::Auto => {
             let source = PodmanSource::connect(&config.podman_sock)
+                .await
                 .with_context(|| format!("connect to podman socket {}", config.podman_sock))?;
             Ok((Arc::new(source), "podman".to_string()))
         }
-        SourceKind::Auto => match PodmanSource::connect(&config.podman_sock) {
-            Ok(source) => Ok((Arc::new(source), "podman".to_string())),
-            Err(error) => {
-                warn!(%error, "podman socket unavailable, falling back to static source");
-                Ok((Arc::new(StaticSource), "static-fallback".to_string()))
-            }
-        },
     }
 }
 
@@ -166,7 +160,7 @@ fn build_source(config: &Config) -> Result<(Arc<dyn ContainerSource>, String)> {
 async fn main() -> Result<()> {
     init_tracing();
     let config = Config::from_env()?;
-    let (source, source_label) = build_source(&config)?;
+    let (source, source_label) = build_source(&config).await?;
     info!(source = %source_label, config_dir = %config.config_dir.display(), "starting nginz");
 
     if config.edge.addresses.is_empty() {

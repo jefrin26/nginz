@@ -2,4 +2,5 @@
 Description=nginz shared bridge network
 
 [Network]
+NetworkName=nginz-net
 Driver=bridge

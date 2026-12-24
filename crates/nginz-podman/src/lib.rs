@@ -6,12 +6,20 @@
 //! provides a deterministic dataset for local development and tests.
 
 use async_trait::async_trait;
-use bollard::models::{ContainerStatsResponse, ContainerSummaryStateEnum};
-use bollard::query_parameters::{ListContainersOptionsBuilder, StatsOptionsBuilder};
+use bollard::errors::Error as BollardError;
+use bollard::models::{ContainerStatsResponse, ContainerSummaryStateEnum, NetworkCreateRequest};
+use bollard::query_parameters::{
+    ListContainersOptions, ListContainersOptionsBuilder, StatsOptionsBuilder,
+};
 use bollard::{ClientVersion, Docker};
 use futures::StreamExt;
 use nginz_domain::{ContainerInfo, ContainerStat};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// The user-defined network nginz shares with the containers it routes to.
+/// Discovery is restricted to this network so a labelled container on another
+/// network can never produce an upstream name that breaks `nginx -t`.
+pub const NGINZ_NETWORK: &str = "nginz-net";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
@@ -30,27 +38,60 @@ pub struct PodmanSource {
 }
 
 impl PodmanSource {
-    /// Connect to the Podman socket. Rootless default is
-    /// `$XDG_RUNTIME_DIR/podman/podman.sock`; mount it into the control
-    /// container and pass that path.
-    pub fn connect(socket_path: &str) -> Result<Self, SourceError> {
+    /// Connect to the Podman socket and ensure `nginz-net` exists. Rootless
+    /// default is `$XDG_RUNTIME_DIR/podman/podman.sock`; mount it into the
+    /// control container and pass that path.
+    pub async fn connect(socket_path: &str) -> Result<Self, SourceError> {
         let version = ClientVersion {
             major_version: 1,
             minor_version: 41,
         };
         let docker = Docker::connect_with_unix(socket_path, 120, &version)
             .map_err(|e| SourceError::Podman(e.to_string()))?;
+        match docker.inspect_network(NGINZ_NETWORK, None).await {
+            Ok(_) => {}
+            Err(BollardError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                docker
+                    .create_network(NetworkCreateRequest {
+                        name: NGINZ_NETWORK.to_string(),
+                        driver: Some("bridge".to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| {
+                        SourceError::Podman(format!("create network {NGINZ_NETWORK}: {e}"))
+                    })?;
+                tracing::info!(network = NGINZ_NETWORK, "created nginz network");
+            }
+            Err(error) => {
+                return Err(SourceError::Podman(format!(
+                    "inspect network {NGINZ_NETWORK}: {error}"
+                )));
+            }
+        }
         Ok(Self { docker })
     }
+}
+
+/// Only running containers attached to `nginz-net` are eligible for routing
+/// and resource sampling.
+fn list_options() -> ListContainersOptions {
+    let mut filters = HashMap::new();
+    filters.insert("network", vec![NGINZ_NETWORK]);
+    ListContainersOptionsBuilder::new()
+        .all(false)
+        .filters(&filters)
+        .build()
 }
 
 #[async_trait]
 impl ContainerSource for PodmanSource {
     async fn containers(&self) -> Result<Vec<ContainerInfo>, SourceError> {
-        let options = ListContainersOptionsBuilder::new().all(false).build();
         let summary = self
             .docker
-            .list_containers(Some(options))
+            .list_containers(Some(list_options()))
             .await
             .map_err(|e| SourceError::Podman(e.to_string()))?;
 
@@ -235,5 +276,20 @@ impl ContainerSource for StaticSource {
                 net_tx: 1_904_512,
             },
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_is_scoped_to_nginz_net() {
+        let options = list_options();
+        assert!(!options.all);
+        assert_eq!(
+            options.filters.as_ref().and_then(|f| f.get("network")),
+            Some(&vec![NGINZ_NETWORK.to_string()])
+        );
     }
 }

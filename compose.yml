@@ -13,9 +13,10 @@
 name: nginz
 
 networks:
-  synapse-bridge:
-    name: synapse-bridge
-    external: true
+  nginz-net:
+    # Created automatically if absent, reused if it already exists. Quadlet
+    # uses the same name via deploy/quadlet/nginz.network.
+    name: nginz-net
 
 volumes:
   nginz-config:
@@ -33,8 +34,6 @@ services:
     container_name: nginz-web-build
     restart: "no"
     working_dir: /web
-    networks:
-      - synapse-bridge
     environment:
       NPM_CONFIG_CACHE: /tmp/npm-cache
     volumes:
@@ -62,7 +61,7 @@ services:
     container_name: nginz-nginx
     restart: unless-stopped
     networks:
-      - synapse-bridge
+      - nginz-net
     # Podman: host user maps to 10001 inside, which is the uid both images run
     # as.
     userns_mode: "keep-id:uid=10001,gid=10001"
@@ -82,7 +81,7 @@ services:
     container_name: nginz-control
     restart: unless-stopped
     networks:
-      - synapse-bridge
+      - nginz-net
     userns_mode: "keep-id:uid=10001,gid=10001"
     depends_on:
       nginx:

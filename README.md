@@ -20,7 +20,7 @@ hostname is served.
         │ socket                   ▼                             │ :80 :443
         │                  ┌──────────────┐                      ▼
         └──────────────────│  React admin │                 upstreams on
-           (never directly) │   console    │             synapse-bridge
+           (never directly) │   console    │                   nginz-net
                            └──────────────┘
 ```
 
@@ -32,9 +32,12 @@ hostname is served.
 | `nginz-control` | `localhost/nginz-control`  | 8090                 | Rust API, reconciler, stats, serves the SPA |
 
 Both run as **uid/gid 10001**, share the `nginz-config` volume and the
-`synapse-bridge` bridge network, and never run as root. The admin console is
-password-protected and reachable through nginx on the names in
-`NGINZ_ADDRESSES`, plus a loopback-only direct listener as a fallback.
+`nginz-net` bridge network, and never run as root. Discovery is limited to
+running containers attached to `nginz-net`; a labelled container on another
+network is ignored. Compose and Quadlet create `nginz-net` automatically if it
+does not exist, and the control plane checks/creates it on startup as well.
+The admin console is password-protected and reachable through nginx on the
+names in `NGINZ_ADDRESSES`, plus a loopback-only direct listener as a fallback.
 
 ## Labels
 
@@ -50,7 +53,7 @@ password-protected and reachable through nginx on the names in
 | `nginz.self`     | no       | `true`                | Marks nginz's own containers so they are never routed.   |
 
 ```sh
-podman run -d --name whoami --network synapse-bridge \
+podman run -d --name whoami --network nginz-net \
   --label nginz.enable=true \
   --label nginz.host=whoami.example.com \
   --label nginz.port=37002 \
@@ -181,7 +184,7 @@ Configure and run:
 
 ```sh
 cp .env.example .env
-$EDITOR .env                 # addresses and admin password
+$EDITOR .env                 # deployment addresses and socket path
 podman compose up -d
 ```
 
@@ -256,12 +259,17 @@ The unit files encode the same flags as the Compose service:
 `RemapUsers=keep-id` with `RemapUid/RemapGid=10001`, `:z` volume labels for
 SELinux, the user's Podman socket, and loopback-only publishing for the console.
 They do not read `.env` automatically; add an absolute path to enable the
-addresses and admin password, for example:
+addresses, for example:
 
 ```ini
 # in nginz-control.container, under [Container]
 EnvironmentFile=/home/you/code/nginz/.env
 ```
+
+`Environment=NGINZ_PODMAN_SOCK=/run/podman/podman.sock` in the unit comes
+after `EnvironmentFile` so the host path from `.env` does not override the
+socket path inside the container. `nginz.network` creates `nginz-net` if it
+does not exist.
 
 If you run Podman *inside* a container or on a system without SELinux
 relabelling, drop the `,z` / `:z` suffixes.
@@ -277,8 +285,9 @@ nginz's single `127.0.0.1:8080` listener. nginz dispatches using the forwarded
 port and host, then proxies to `http://<container-name>:<nginz.upstream_port>`,
 never to an IP. If `nginz.upstream_port` is omitted, it equals `nginz.port`.
 Name resolution comes from Podman's aardvark-dns, which only works on a
-user-defined network — that is why everything shares `synapse-bridge` rather
-than using the default bridge or host networking.
+user-defined network — that is why everything shares `nginz-net` rather
+than using the default bridge or host networking. Discovery (and stats)
+only considers running containers attached to `nginz-net`.
 
 ## Configuration
 
@@ -289,7 +298,7 @@ than using the default bridge or host networking.
 | `NGINZ_CONFIG_DIR`       | `/config`                               | Shared protocol volume                                    |
 | `NGINZ_LISTEN`           | `0.0.0.0:8090`                          | API/console bind address                                  |
 | `NGINZ_WEB_DIR`          | `web/dist`                              | Compiled admin console                                    |
-| `NGINZ_SOURCE`           | `auto`                                  | `podman`, `static`, or `auto` (fallback)                  |
+| `NGINZ_SOURCE`           | `auto`                                  | `podman`, `static` (dev/demo), or `auto` (Podman, no fallback) |
 | `NGINZ_PODMAN_SOCK`      | `/run/podman/podman.sock`               | Podman API socket                                         |
 | `NGINZ_STATS_URL`        | `http://127.0.0.1:8081/stub_status`     | nginx `stub_status` endpoint                              |
 | `NGINZ_RECONCILE_MS`     | `3000`                                  | Discovery interval                                        |
@@ -297,8 +306,11 @@ than using the default bridge or host networking.
 | `NGINZ_STALE_MS`         | `max(4 × reconcile, 10s)`               | When the UI flags the snapshot as stale                   |
 | `NGINZ_STATS_CAPACITY`   | `720`                                   | Samples retained in memory                                |
 
-`NGINZ_SOURCE=static` serves a fixed demo dataset and does not wait for the
-nginx agent, which makes it usable without Podman or nginx.
+`NGINZ_SOURCE=auto` and `NGINZ_SOURCE=podman` both require a working Podman
+socket and `nginz-net`; if unavailable, the control plane fails loudly instead
+of silently serving demo data. `NGINZ_SOURCE=static` is an explicit dev/demo
+mode that serves a fixed dataset and does not wait for the nginx agent, so it
+works without Podman or nginx.
 
 Compose also reads `NGINZ_BIND_IP`, `NGINZ_EDGE_PORT_RANGE`,
 `NGINZ_CONSOLE_BIND`, `NGINZ_CONSOLE_PORT` and `NGINZ_PODMAN_SOCK`;
