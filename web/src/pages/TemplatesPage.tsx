@@ -38,21 +38,6 @@ export function TemplatesPage() {
   const dirty = name !== original.name || body !== original.body;
   const canDelete = !creating && selectedId !== active && list.length > 1;
 
-  if (guiBuilder) {
-    return (
-      <TemplateWizard
-        create={create}
-        onCreated={(id) => {
-          setGuiBuilder(false);
-          setCreating(false);
-          setSelectedId(id);
-          void refetch();
-        }}
-        onCancel={() => setGuiBuilder(false)}
-      />
-    );
-  }
-
   const loadTemplate = async (id: string) => {
     setBusy(true);
     setFeedback(null);
@@ -76,6 +61,21 @@ export function TemplatesPage() {
     const initial = list.find((item) => item.id === active) ?? list[0];
     void loadTemplate(initial.id);
   }, [active, creating, list.length, selectedId]);
+
+  if (guiBuilder) {
+    return (
+      <TemplateWizard
+        create={create}
+        onCreated={(id) => {
+          setGuiBuilder(false);
+          setCreating(false);
+          setSelectedId(id);
+          void refetch();
+        }}
+        onCancel={() => setGuiBuilder(false)}
+      />
+    );
+  }
 
   const run = async (action: () => Promise<void>, success?: string) => {
     setBusy(true);
