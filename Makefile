@@ -20,17 +20,18 @@ fmt:
 
 # Build both container images.
 images:
-	podman build -t localhost/nginz-nginx:latest -f nginx/Dockerfile nginx
+	podman build --build-arg NGINZ_CERTBOT_DNS_PLUGIN="$(NGINZ_CERTBOT_DNS_PLUGIN)" \
+		-t localhost/nginz-nginx:latest -f nginx/Dockerfile nginx
 	podman build -t localhost/nginz-control:latest -f control/Dockerfile .
 
 # Control plane with the static fixture source (no Podman needed).
 dev:
 	NGINZ_SOURCE=static NGINZ_CONFIG_DIR=/tmp/nginz-config cargo run -p nginz-app
 
-# Compose deployment (reads .env). The web-build service in compose.yml is
-# recreated on every up, so frontend changes need no image rebuild.
+# Compose deployment. The web-build service in compose.yml is recreated on
+# every up, so frontend changes need no image rebuild.
 up:
-	podman compose up -d --build
+	NGINZ_CERTBOT_DNS_PLUGIN="$(NGINZ_CERTBOT_DNS_PLUGIN)" podman compose up -d --build
 
 down:
 	podman compose down

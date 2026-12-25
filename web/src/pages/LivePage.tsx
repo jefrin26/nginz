@@ -6,7 +6,7 @@ import { PageHeader } from "../components/PageHeader";
 import { Sparkline } from "../components/Sparkline";
 import { StatCard } from "../components/StatCard";
 import { useNow } from "../hooks/useNow";
-import { formatBytes, formatClock, formatNumber, timeAgo } from "../lib/format";
+import { formatBytes, formatNumber, timeAgo } from "../lib/format";
 import { connectionPoints, containerMetricSeries, requestRatePoints } from "../viewmodels/selectors";
 import { useTelemetry } from "../viewmodels/TelemetryContext";
 
@@ -26,16 +26,6 @@ export function LivePage() {
     { label: "Waiting", value: nginx?.waiting ?? 0, accent: "amber" },
   ];
   const statePeak = Math.max(1, ...connectionStates.map((item) => item.value));
-
-  const counters = [
-    ["Active connections", nginx?.active],
-    ["Accepted", nginx?.accepts],
-    ["Handled", nginx?.handled],
-    ["Total requests", nginx?.requests],
-    ["Reading", nginx?.reading],
-    ["Writing", nginx?.writing],
-    ["Waiting", nginx?.waiting],
-  ] as const;
 
   return (
     <div className="stack">
@@ -209,37 +199,6 @@ export function LivePage() {
                 </article>
               );
             })}
-          </div>
-        )}
-      </section>
-
-      <section className="panel">
-        <div className="panel-head">
-          <div>
-            <span className="eyebrow">nginx stub_status</span>
-            <h2>Latest snapshot</h2>
-            <p>
-              {latest
-                ? `Sampled at ${formatClock(latest.ts_ms)} (${timeAgo(latest.ts_ms, now)}) from ${containers.length} container stat(s).`
-                : "No nginx snapshot received yet."}
-            </p>
-          </div>
-          <LiveBadge state={state} size="sm" />
-        </div>
-        {nginx ? (
-          <div className="snapshot-grid">
-            {counters.map(([label, value]) => (
-              <div className="snapshot-cell" key={label}>
-                <span>{label}</span>
-                <strong>{value === undefined ? "—" : formatNumber(value)}</strong>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="empty-state">
-            <span className="empty-icon"><Icon name="activity" size={24} /></span>
-            <strong>No stub_status data</strong>
-            <span className="muted">Check that nginx is reachable at the configured stats URL.</span>
           </div>
         )}
       </section>

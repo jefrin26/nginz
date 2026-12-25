@@ -8,10 +8,11 @@
 
 use anyhow::{bail, Context, Result};
 use nginz_api::dto::ApplyStatusDto;
-use nginz_api::{router, AppState, CredentialStore};
-use nginz_domain::{build_discovery_with, console_hosts, Addresses};
+use nginz_api::{router, AppState, CredentialStore, Settings, SettingsStore};
+use nginz_domain::{build_discovery_with_port, console_hosts, Addresses};
+use nginz_nginx::acme;
 use nginz_nginx::templates::{RouteTemplateStore, TemplateStore};
-use nginz_nginx::{render_routes, sha256_hex, Applier, ConsoleVhost};
+use nginz_nginx::{cert_ready, render_routes, sha256_hex, Applier, ConsoleVhost, RenderOptions};
 use nginz_podman::{ContainerSource, PodmanSource, StaticSource};
 use nginz_stats::{now_ms, Sample, StatsStore, StubStatusPoller};
 use std::collections::HashMap;
@@ -30,15 +31,22 @@ enum SourceKind {
     Auto,
 }
 
-/// Everything the reconcile loop needs to turn discovery into configuration.
-/// Cloned into the task; the rest of [`Config`] is startup-only.
+/// Everything the reconcile loop needs to turn persisted settings and
+/// discovery into configuration.
 #[derive(Clone)]
 struct EdgeConfig {
     addresses: Addresses,
+    http_port: u16,
+    https_port: u16,
     console_tls: bool,
     console_cert: Option<String>,
     console_upstream: String,
+    acme_dns_provider: bool,
 }
+
+const HTTP_PORT: u16 = 80;
+const HTTPS_PORT: u16 = 443;
+const CONSOLE_UPSTREAM: &str = "nginz-control:8090";
 
 struct Config {
     config_dir: PathBuf,
@@ -52,7 +60,6 @@ struct Config {
     stale_after_ms: u64,
     stats_capacity: usize,
     wait_for_apply: bool,
-    edge: EdgeConfig,
 }
 
 impl Config {
@@ -63,23 +70,6 @@ impl Config {
             _ => SourceKind::Auto,
         };
         let reconcile_ms = env_u64("NGINZ_RECONCILE_MS", 3_000);
-
-        let addresses = Addresses::parse(&std::env::var("NGINZ_ADDRESSES").unwrap_or_default())
-            .map_err(|error| anyhow::anyhow!("NGINZ_ADDRESSES: {error}"))?;
-        let console_tls = env_bool("NGINZ_CONSOLE_TLS");
-        let console_cert = non_empty("NGINZ_CONSOLE_CERT");
-        if let Some(cert) = &console_cert {
-            nginz_domain::validate_slug(cert)
-                .map_err(|error| anyhow::anyhow!("NGINZ_CONSOLE_CERT: {error}"))?;
-        }
-        if console_tls && console_cert.is_none() {
-            bail!("NGINZ_CONSOLE_TLS=true requires NGINZ_CONSOLE_CERT (a file name in certs/)");
-        }
-
-        let console_upstream =
-            std::env::var("NGINZ_CONSOLE_UPSTREAM").unwrap_or_else(|_| "nginz-control:8090".into());
-        validate_upstream(&console_upstream)
-            .context("NGINZ_CONSOLE_UPSTREAM must be <container>:<port>")?;
 
         Ok(Self {
             config_dir: std::env::var("NGINZ_CONFIG_DIR")
@@ -102,12 +92,6 @@ impl Config {
             stale_after_ms: env_u64("NGINZ_STALE_MS", reconcile_ms.saturating_mul(4).max(10_000)),
             stats_capacity: env_u64("NGINZ_STATS_CAPACITY", 720) as usize,
             wait_for_apply: !matches!(source, SourceKind::Static),
-            edge: EdgeConfig {
-                addresses,
-                console_tls,
-                console_cert,
-                console_upstream,
-            },
         })
     }
 }
@@ -119,31 +103,22 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn env_bool(key: &str) -> bool {
-    std::env::var(key)
-        .map(|value| {
-            value.eq_ignore_ascii_case("true") || value == "1" || value.eq_ignore_ascii_case("yes")
-        })
-        .unwrap_or(false)
-}
-
-fn non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-/// The console upstream is interpolated into `proxy_pass`, so keep it to the
-/// same shape as a route upstream rather than trusting the environment.
-fn validate_upstream(value: &str) -> Result<()> {
-    let (host, port) = value
-        .rsplit_once(':')
-        .with_context(|| format!("'{value}' is not <container>:<port>"))?;
-    nginz_domain::validate_container_name(host).map_err(|error| anyhow::anyhow!("{error}"))?;
-    port.parse::<u16>()
-        .with_context(|| format!("'{port}' is not a port"))?;
-    Ok(())
+fn edge_from_settings(settings: &Settings) -> Result<EdgeConfig> {
+    let addresses = settings
+        .parsed_addresses()
+        .map_err(|error| anyhow::anyhow!("settings: {error}"))?;
+    if settings.console_tls && settings.console_cert.is_none() {
+        bail!("settings: console TLS requires a certificate slug");
+    }
+    Ok(EdgeConfig {
+        addresses,
+        http_port: HTTP_PORT,
+        https_port: HTTPS_PORT,
+        console_tls: settings.console_tls,
+        console_cert: settings.console_cert.clone(),
+        console_upstream: CONSOLE_UPSTREAM.to_string(),
+        acme_dns_provider: settings.acme_dns_provider.is_some(),
+    })
 }
 
 async fn build_source(config: &Config) -> Result<(Arc<dyn ContainerSource>, String)> {
@@ -165,18 +140,10 @@ async fn main() -> Result<()> {
     let (source, source_label) = build_source(&config).await?;
     info!(source = %source_label, config_dir = %config.config_dir.display(), "starting nginz");
 
-    if config.edge.addresses.is_empty() {
-        info!("NGINZ_ADDRESSES is empty: no console vhost, console only on its own port");
-    } else {
-        info!(
-            addresses = %config.edge.addresses.describe(),
-            tls = config.edge.console_tls,
-            "admin console served by nginx on these addresses"
-        );
-    }
-
     let applier = Applier::new(&config.config_dir);
     applier.ensure_dirs().context("create config directories")?;
+    let settings =
+        Arc::new(SettingsStore::load(&config.config_dir).context("load persistent settings")?);
     let templates = Arc::new(TemplateStore::new(&config.config_dir));
     templates
         .init()
@@ -210,24 +177,17 @@ async fn main() -> Result<()> {
         credentials,
         templates,
         assignments,
+        settings,
     ));
 
     // Reconcile once before serving so the UI has data immediately.
-    reconcile_once(
-        &state,
-        source.as_ref(),
-        &applier,
-        &config.edge,
-        config.wait_for_apply,
-    )
-    .await;
+    reconcile_once(&state, source.as_ref(), &applier, config.wait_for_apply).await;
 
     tokio::spawn(reconcile_loop(
         state.clone(),
         source.clone(),
         applier,
         reconcile_rx,
-        config.edge.clone(),
         config.reconcile_ms,
         config.wait_for_apply,
     ));
@@ -261,9 +221,18 @@ async fn reconcile_once(
     state: &Arc<AppState>,
     source: &dyn ContainerSource,
     applier: &Applier,
-    edge: &EdgeConfig,
     wait_for_apply: bool,
 ) {
+    let settings = state.settings.snapshot().await;
+    let edge = match edge_from_settings(&settings) {
+        Ok(edge) => edge,
+        Err(error) => {
+            warn!(%error, "invalid persistent settings");
+            state.publish_source_error(error.to_string());
+            return;
+        }
+    };
+
     let containers = match source.containers().await {
         Ok(containers) => containers,
         Err(error) => {
@@ -273,30 +242,55 @@ async fn reconcile_once(
         }
     };
 
-    let mut discovery = build_discovery_with(containers, &edge.addresses);
+    let mut discovery = build_discovery_with_port(containers, &edge.addresses, edge.http_port);
 
     // The console vhost is deployment configuration, not a labelled route, so
     // it never shows up in the route list. A name a route already owns is
     // either merged into that route's server block or reported as unusable.
-    let placement = console_hosts(&discovery.routes, &edge.addresses, 80);
+    let console_port = if edge.console_tls {
+        edge.https_port
+    } else {
+        edge.http_port
+    };
+    let placement = console_hosts(&discovery.routes, &edge.addresses, console_port);
     if !placement.issues.is_empty() {
         discovery.issues.extend(placement.issues);
-        discovery
-            .issues
-            .sort_by(|a, b| (&a.container, &a.code).cmp(&(&b.container, &b.code)));
     }
     let console = if placement.standalone.is_empty() && placement.merged.is_empty() {
         None
     } else {
         Some(ConsoleVhost {
             names: placement.standalone,
-            port: 80,
+            port: console_port,
             merged: placement.merged,
             tls: edge.console_tls,
             cert: edge.console_cert.clone(),
             upstream: edge.console_upstream.clone(),
         })
     };
+
+    // Publish which certificates certbot should issue, and surface issuance
+    // state as issues so TLS hosts are never shown as ready before they exist.
+    let desired = acme::desired_certs(&discovery.routes, console.as_ref());
+    if let Err(error) = acme::write_desired(&state.config_dir, &desired) {
+        warn!(%error, "write desired certificates failed");
+        state.publish_source_error(format!("write ACME desired certs: {error}"));
+        return;
+    }
+    let acme_status = acme::read_status(&state.config_dir);
+    discovery.issues.extend(acme::cert_issues(
+        &state.config_dir,
+        &discovery.routes,
+        console.as_ref(),
+        acme_status.as_ref(),
+        edge.acme_dns_provider,
+    ));
+    discovery
+        .issues
+        .sort_by(|a, b| (&a.container, &a.code).cmp(&(&b.container, &b.code)));
+    discovery
+        .issues
+        .dedup_by(|a, b| a.container == b.container && a.code == b.code && a.message == b.message);
 
     let templates: HashMap<String, (String, Option<String>)> = match state.templates.list() {
         Ok(records) => records
@@ -316,7 +310,17 @@ async fn reconcile_once(
             .ok_or_else(|| format!("template '{id}' not found"))
     };
     let assignments = state.assignments.all();
-    let rendered = match render_routes(&discovery.routes, &assignments, &lookup, console.as_ref()) {
+    let rendered = match render_routes(
+        &discovery.routes,
+        &RenderOptions {
+            assignments: &assignments,
+            lookup: &lookup,
+            console: console.as_ref(),
+            http_port: edge.http_port,
+            config_dir: &state.config_dir,
+            cert_ready: &|slug| cert_ready(&state.config_dir, slug),
+        },
+    ) {
         Ok(rendered) => rendered,
         Err(error) => {
             warn!(%error, "config render failed");
@@ -391,7 +395,6 @@ async fn reconcile_loop(
     source: Arc<dyn ContainerSource>,
     applier: Applier,
     mut trigger: mpsc::Receiver<()>,
-    edge: EdgeConfig,
     interval_ms: u64,
     wait_for_apply: bool,
 ) {
@@ -407,7 +410,7 @@ async fn reconcile_loop(
                 }
             }
         }
-        reconcile_once(&state, source.as_ref(), &applier, &edge, wait_for_apply).await;
+        reconcile_once(&state, source.as_ref(), &applier, wait_for_apply).await;
     }
 }
 

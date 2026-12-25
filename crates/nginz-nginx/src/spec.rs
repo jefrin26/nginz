@@ -342,7 +342,10 @@ pub fn compile_route_spec(
         ));
     }
     if let Some(uri) = &spec.auth_request {
-        out.push_str(&format!("        auth_request {};\n", safe("auth_request", uri)?));
+        out.push_str(&format!(
+            "        auth_request {};\n",
+            safe("auth_request", uri)?
+        ));
     }
     if let Some(zone) = &spec.limit_req_zone {
         out.push_str(&format!(
@@ -375,14 +378,20 @@ pub fn compile_route_spec(
             let status = spec.target.status.unwrap_or(404);
             out.push_str(&format!(
                 "        return {status} \"{}\";\n",
-                safe("target.body_or_url", spec.target.body_or_url.as_deref().unwrap_or(""))?
+                safe(
+                    "target.body_or_url",
+                    spec.target.body_or_url.as_deref().unwrap_or("")
+                )?
             ));
         }
         "redirect" => {
             let code = spec.target.redirect_code.unwrap_or(301);
             out.push_str(&format!(
                 "        return {code} {};\n",
-                safe("target.body_or_url", spec.target.body_or_url.as_deref().unwrap_or(""))?
+                safe(
+                    "target.body_or_url",
+                    spec.target.body_or_url.as_deref().unwrap_or("")
+                )?
             ));
         }
         other => return Err(invalid(format!("target.kind: unknown '{other}'"))),
@@ -397,8 +406,8 @@ pub fn compile_route_spec(
     }
     if headers.forwarded {
         out.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
-        out.push_str("        proxy_set_header X-Forwarded-Proto $forwarded_proto;\n");
-        out.push_str("        proxy_set_header X-Forwarded-Port $nginz_forwarded_port;\n");
+        out.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n");
+        out.push_str("        proxy_set_header X-Forwarded-Port $server_port;\n");
         out.push_str("        proxy_set_header X-Forwarded-Host $host;\n");
     }
     if headers.upgrade || spec.websocket {
@@ -471,11 +480,22 @@ pub fn compile_route_spec(
         out.push_str(&format!("        {}", line.trim_start()));
     }
 
-    Ok((out, if upstream_body.is_empty() { None } else { Some(upstream_body) }))
+    Ok((
+        out,
+        if upstream_body.is_empty() {
+            None
+        } else {
+            Some(upstream_body)
+        },
+    ))
 }
 
 pub(crate) fn bool_str(value: bool) -> &'static str {
-    if value { "on" } else { "off" }
+    if value {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 pub(crate) fn render_header(field: &str, header: &HeaderSpec) -> Result<String, TemplateError> {
@@ -517,7 +537,9 @@ fn safe_header_name(value: &str) -> Result<String, TemplateError> {
     let value = value.trim();
     if value.is_empty()
         || value.len() > 128
-        || !value.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
     {
         return Err(invalid("headers.name: invalid header name"));
     }
@@ -635,14 +657,22 @@ fn validate_route_spec(spec: &RouteTemplateSpec) -> Result<(), TemplateError> {
             if !(200..=599).contains(&status) {
                 return Err(invalid("target.status: must be 200-599"));
             }
-            safe("target.body_or_url", spec.target.body_or_url.as_deref().unwrap_or(""))?;
+            safe(
+                "target.body_or_url",
+                spec.target.body_or_url.as_deref().unwrap_or(""),
+            )?;
         }
         "redirect" => {
             let code = spec.target.redirect_code.unwrap_or(301);
             if ![301, 302, 307, 308].contains(&code) {
-                return Err(invalid("target.redirect_code: must be 301, 302, 307 or 308"));
+                return Err(invalid(
+                    "target.redirect_code: must be 301, 302, 307 or 308",
+                ));
             }
-            safe("target.body_or_url", spec.target.body_or_url.as_deref().unwrap_or(""))?;
+            safe(
+                "target.body_or_url",
+                spec.target.body_or_url.as_deref().unwrap_or(""),
+            )?;
         }
         other => return Err(invalid(format!("target.kind: unknown '{other}'"))),
     }

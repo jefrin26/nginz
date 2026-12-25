@@ -8,6 +8,8 @@ use nginz_stats::{NginxStats, Sample};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::settings::Settings;
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct IssueDto {
@@ -211,6 +213,54 @@ pub struct SessionDto {
     pub authenticated: bool,
     pub needs_setup: bool,
     pub username: Option<String>,
+}
+
+/// Operator-facing deployment settings. DNS credentials are never included;
+/// `dns_credentials_configured` only reports whether a credentials file exists.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SettingsDto {
+    pub addresses: String,
+    pub console_tls: bool,
+    pub console_cert: Option<String>,
+    pub acme_email: Option<String>,
+    pub acme_staging: bool,
+    #[ts(type = "number")]
+    pub acme_renew_days: u64,
+    pub acme_dns_provider: Option<String>,
+    pub dns_credentials_configured: bool,
+}
+
+impl SettingsDto {
+    pub fn from_settings(settings: &Settings, dns_credentials_configured: bool) -> Self {
+        Self {
+            addresses: settings.addresses.clone(),
+            console_tls: settings.console_tls,
+            console_cert: settings.console_cert.clone(),
+            acme_email: settings.acme_email.clone(),
+            acme_staging: settings.acme_staging,
+            acme_renew_days: settings.acme_renew_days,
+            acme_dns_provider: settings.acme_dns_provider.clone(),
+            dns_credentials_configured,
+        }
+    }
+}
+
+/// Settings submitted by the admin console. A missing `dns_credentials` keeps
+/// the existing secret; an empty string removes it.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateSettingsDto {
+    pub addresses: String,
+    pub console_tls: bool,
+    pub console_cert: Option<String>,
+    pub acme_email: Option<String>,
+    pub acme_staging: bool,
+    #[ts(type = "number")]
+    pub acme_renew_days: u64,
+    pub acme_dns_provider: Option<String>,
+    #[ts(optional)]
+    pub dns_credentials: Option<String>,
 }
 
 /// Summary of a saved config template (no body, for list/dropdown views).

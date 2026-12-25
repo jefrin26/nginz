@@ -1,6 +1,5 @@
 # nginz: nginx data plane + Rust control plane on a shared bridge network.
 #
-#   cp .env.example .env        # then edit it
 #   podman compose up -d        # rebuilds the UI, starts/updates the stack
 #   podman compose up -d --build # also rebuilds the Rust/nginx images
 #
@@ -57,6 +56,10 @@ services:
   nginx:
     build:
       context: ./nginx
+      args:
+        # Optional, only needed for wildcard/DNS-01 certificates. Examples:
+        # certbot-dns-cloudflare, certbot-dns-route53.
+        NGINZ_CERTBOT_DNS_PLUGIN: ${NGINZ_CERTBOT_DNS_PLUGIN:-}
     image: localhost/nginz-nginx:latest
     container_name: nginz-nginx
     restart: unless-stopped
@@ -66,8 +69,12 @@ services:
     # as.
     userns_mode: "keep-id:uid=10001,gid=10001"
     ports:
-      # Host nginx terminates external traffic and proxies to this listener.
-      - "127.0.0.1:8080:8080"
+      # nginz-nginx is the public edge. Rootless Podman needs the host
+      # net.ipv4.ip_unprivileged_port_start=0 for these low ports.
+      - "80:80"
+      - "443:443"
+      # Add every custom nginz.port here, for example:
+      # - "37002:37002"
     volumes:
       - nginz-config:/config
     labels:
@@ -88,25 +95,21 @@ services:
         condition: service_started
       web-build:
         condition: service_completed_successfully
-    env_file:
-      - .env
     environment:
       NGINZ_SOURCE: podman
       NGINZ_LISTEN: 0.0.0.0:8090
       NGINZ_STATS_URL: http://nginz-nginx:8081/stub_status
-      # NGINZ_PODMAN_SOCK in .env is the *host* socket path used by the volume
-      # below; inside the container it is always /run/podman/podman.sock.
       NGINZ_PODMAN_SOCK: /run/podman/podman.sock
     ports:
-      # The console is also served by nginx on NGINZ_ADDRESSES; this direct
-      # port is the fallback (and the only way in when NGINZ_ADDRESSES is empty).
-      - "${NGINZ_CONSOLE_BIND:-127.0.0.1}:${NGINZ_CONSOLE_PORT:-8090}:8090"
+      # The console is also served by nginx on Settings addresses; this direct
+      # port is the fallback (and the only way in when no address is configured).
+      - "127.0.0.1:8090:8090"
     volumes:
       # Freshly built UI from web-build; overrides the image's baked fallback.
       - nginz-web:/app/web:ro
       - nginz-config:/config
       # Rootless Podman API of the user running compose.
-      - "${NGINZ_PODMAN_SOCK:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock"
+      - "${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock:/run/podman/podman.sock"
     labels:
       nginz.self: "true"
     healthcheck:

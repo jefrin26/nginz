@@ -30,9 +30,10 @@ use tokio::sync::{mpsc, RwLock};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use crate::dto::{
-    ApplyStatusDto, HealthDto, RouteDto, RoutesResponse, SampleDto, StatsResponse, TemplateDto,
-    TemplateSummaryDto, TemplatesResponse,
+    ApplyStatusDto, HealthDto, RouteDto, RoutesResponse, SampleDto, SettingsDto, StatsResponse,
+    TemplateDto, TemplateSummaryDto, TemplatesResponse,
 };
+use crate::settings::{Settings, SettingsError, SettingsStore};
 
 pub const SESSION_COOKIE: &str = "nginz_session";
 pub const SESSION_TTL_SECONDS: u64 = 8 * 60 * 60;
@@ -58,6 +59,7 @@ pub struct AppState {
     pub sessions: Arc<SessionStore>,
     pub templates: Arc<TemplateStore>,
     pub assignments: Arc<RouteTemplateStore>,
+    pub settings: Arc<SettingsStore>,
     pub version: &'static str,
 }
 
@@ -291,6 +293,7 @@ impl AppState {
         credentials: Arc<CredentialStore>,
         templates: Arc<TemplateStore>,
         assignments: Arc<RouteTemplateStore>,
+        settings: Arc<SettingsStore>,
     ) -> Self {
         Self {
             published: ArcSwap::from_pointee(Published::default()),
@@ -304,6 +307,7 @@ impl AppState {
             sessions: Arc::new(SessionStore::new()),
             templates,
             assignments,
+            settings,
             version: env!("CARGO_PKG_VERSION"),
         }
     }
@@ -420,6 +424,24 @@ impl AppState {
             version: self.version.to_string(),
             source: self.source_label.clone(),
         }
+    }
+
+    pub async fn settings_response(&self) -> SettingsDto {
+        let settings = self.settings.snapshot().await;
+        SettingsDto::from_settings(&settings, self.settings.credentials_configured())
+    }
+
+    pub async fn update_settings(
+        &self,
+        settings: Settings,
+        credentials: Option<String>,
+    ) -> Result<SettingsDto, SettingsError> {
+        let settings = self.settings.update(settings, credentials).await?;
+        let _ = self.reconcile_tx.send(()).await;
+        Ok(SettingsDto::from_settings(
+            &settings,
+            self.settings.credentials_configured(),
+        ))
     }
 
     /// Count how many discovered routes currently resolve to `template_id`,

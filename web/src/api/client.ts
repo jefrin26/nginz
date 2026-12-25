@@ -6,11 +6,13 @@ import type { HealthDto } from "../bindings/HealthDto";
 import type { RoutesResponse } from "../bindings/RoutesResponse";
 import type { RouteTemplateSpec } from "../bindings/RouteTemplateSpec";
 import type { SessionDto } from "../bindings/SessionDto";
+import type { SettingsDto } from "../bindings/SettingsDto";
 import type { StatsResponse } from "../bindings/StatsResponse";
 import type { TemplateDto } from "../bindings/TemplateDto";
 import type { TemplatePreviewDto } from "../bindings/TemplatePreviewDto";
 import type { TemplatesResponse } from "../bindings/TemplatesResponse";
 import type { UpdateTemplateDto } from "../bindings/UpdateTemplateDto";
+import type { UpdateSettingsDto } from "../bindings/UpdateSettingsDto";
 import type { ValidateTemplateDto } from "../bindings/ValidateTemplateDto";
 
 export class ApiError extends Error {
@@ -108,6 +110,9 @@ export const api = {
   status: () => getJson<ApplyStatusDto>("/api/status"),
   stats: () => getJson<StatsResponse>("/api/stats"),
   reconcile: async (): Promise<void> => postEmpty("/api/reconcile"),
+  settings: () => getJson<SettingsDto>("/api/settings"),
+  updateSettings: (input: UpdateSettingsDto) =>
+    sendJson<SettingsDto>("PUT", "/api/settings", input),
 
   templates: () => getJson<TemplatesResponse>("/api/templates"),
   template: (id: string) => getJson<TemplateDto>(`/api/templates/${encodeURIComponent(id)}`),

@@ -663,6 +663,32 @@ tbody tr:last-child td { border-bottom: 0; }
 .code-line { display: flex; padding: 0 18px; color: var(--text-secondary); font: 11px/1.75 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; white-space: pre; }
 .line-number { width: 32px; flex: none; margin-right: 16px; padding-right: 10px; border-right: 1px solid var(--border); color: var(--subtle); text-align: right; user-select: none; }
 
+/* ---------- settings ---------- */
+.settings-form { display: flex; flex-direction: column; gap: 20px; }
+.settings-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.settings-textarea { resize: vertical; line-height: 1.55; }
+.settings-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  margin-top: 16px;
+  border: 1px solid color-mix(in srgb, var(--blue) 30%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--blue) 8%, transparent);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.settings-callout svg { flex: none; color: var(--blue); margin-top: 2px; }
+.settings-callout code { color: var(--text); font-size: 11px; }
+.settings-clear-row { margin-top: 16px; }
+.settings-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
 /* ---------- templates ---------- */
 .button-danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
 .button-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 22%, transparent); }

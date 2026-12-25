@@ -282,6 +282,15 @@ fn parse_port(value: &str, label: &str) -> Result<u16, ValidationError> {
 /// `Ok(None)` means the container did not opt in (`nginz.enable` absent/false)
 /// or is nginz itself (`nginz.self=true`).
 pub fn parse_route(container: &ContainerInfo) -> Result<Option<Route>, Issue> {
+    parse_route_with_default_port(container, 80)
+}
+
+/// Like [`parse_route`], but lets the deployment choose the public port used
+/// when `nginz.port` is omitted. The ordinary domain-level default remains 80.
+pub fn parse_route_with_default_port(
+    container: &ContainerInfo,
+    default_port: u16,
+) -> Result<Option<Route>, Issue> {
     let enabled = truthy(container.labels.get(LABEL_ENABLE));
     let is_self = truthy(container.labels.get(LABEL_SELF));
     if !enabled || is_self {
@@ -306,7 +315,7 @@ pub fn parse_route(container: &ContainerInfo) -> Result<Option<Route>, Issue> {
     // and can be overridden with `nginz.upstream_port`.
     let port = match container.labels.get(LABEL_PORT) {
         Some(raw) => parse_port(raw, LABEL_PORT).map_err(|e| issue(e.code, e.message))?,
-        None => 80,
+        None => default_port,
     };
     let upstream_port = match container.labels.get(LABEL_UPSTREAM_PORT) {
         Some(raw) => parse_port(raw, LABEL_UPSTREAM_PORT).map_err(|e| issue(e.code, e.message))?,
@@ -489,11 +498,21 @@ pub fn build_discovery(containers: Vec<ContainerInfo>) -> Discovery {
 /// Like [`build_discovery`], but also rejects routes whose host is outside the
 /// deployment's declared addresses.
 pub fn build_discovery_with(containers: Vec<ContainerInfo>, addresses: &Addresses) -> Discovery {
+    build_discovery_with_port(containers, addresses, 80)
+}
+
+/// Like [`build_discovery_with`], using `default_port` when a route does not
+/// specify `nginz.port`.
+pub fn build_discovery_with_port(
+    containers: Vec<ContainerInfo>,
+    addresses: &Addresses,
+    default_port: u16,
+) -> Discovery {
     let mut routes = Vec::new();
     let mut issues = Vec::new();
 
     for container in &containers {
-        match parse_route(container) {
+        match parse_route_with_default_port(container, default_port) {
             Ok(Some(route)) => {
                 if !addresses.is_empty() && !addresses.allows(&route.host) {
                     issues.push(Issue {
@@ -602,6 +621,17 @@ mod tests {
         assert_eq!(route.upstream, "whoami:80");
         assert_eq!(route.path, "/");
         assert!(!route.tls);
+    }
+
+    #[test]
+    fn deployment_default_port_can_replace_http_default() {
+        let c = container(
+            "whoami",
+            &[(LABEL_ENABLE, "true"), (LABEL_HOST, "whoami.example.com")],
+        );
+        let route = parse_route_with_default_port(&c, 18080).unwrap().unwrap();
+        assert_eq!(route.port, 18080);
+        assert_eq!(route.upstream_port, 18080);
     }
 
     #[test]

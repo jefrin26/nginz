@@ -1,5 +1,5 @@
 [Unit]
-Description=nginz data plane (nginx + reload agent)
+Description=nginz public data plane (nginx + reload agent + certbot)
 Wants=network-online.target
 After=network-online.target
 
@@ -14,8 +14,12 @@ RemapUsers=keep-id
 RemapUid=10001
 RemapGid=10001
 
-# Host nginx terminates external traffic and proxies to this listener.
-PublishPort=127.0.0.1:8080:8080
+# nginz-nginx is the public edge. Rootless Podman needs the host
+# net.ipv4.ip_unprivileged_port_start=0 for these low ports.
+PublishPort=80:80
+PublishPort=443:443
+# Add every custom nginz.port here, for example:
+# PublishPort=37002:37002
 
 Volume=nginz-config:/config:z
 

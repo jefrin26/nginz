@@ -12,7 +12,9 @@
 //! `nginx -t`.
 
 use crate::spec::{compile_route_spec, RouteTemplateSpec, TemplateSource};
-use crate::{sha256_hex, validate_route_template, validate_upstream_template, DEFAULT_ROUTE_TEMPLATE};
+use crate::{
+    sha256_hex, validate_route_template, validate_upstream_template, DEFAULT_ROUTE_TEMPLATE,
+};
 use nginz_domain::validate_slug;
 use std::collections::HashMap;
 use std::fs;
@@ -269,7 +271,15 @@ impl TemplateStore {
 fn compile_input(
     body: Option<&str>,
     spec: Option<&RouteTemplateSpec>,
-) -> Result<(String, Option<String>, TemplateSource, Option<RouteTemplateSpec>), TemplateError> {
+) -> Result<
+    (
+        String,
+        Option<String>,
+        TemplateSource,
+        Option<RouteTemplateSpec>,
+    ),
+    TemplateError,
+> {
     match spec {
         Some(spec) => {
             let (body, upstream) = compile_route_spec(spec)?;
@@ -292,7 +302,8 @@ fn validate_name(name: &str, body: &str, upstream_body: Option<&str>) -> Result<
             "template name must be 1-64 characters".into(),
         ));
     }
-    if body.len() > MAX_TEMPLATE_BYTES || upstream_body.is_some_and(|s| s.len() > MAX_TEMPLATE_BYTES)
+    if body.len() > MAX_TEMPLATE_BYTES
+        || upstream_body.is_some_and(|s| s.len() > MAX_TEMPLATE_BYTES)
     {
         return Err(TemplateError::Invalid("template is too large".into()));
     }
@@ -405,7 +416,9 @@ fn slugify(name: &str) -> Result<String, TemplateError> {
     }
     let slug = slug.trim_matches('-').to_string();
     if slug.is_empty() {
-        return Err(TemplateError::Invalid("template name has no usable characters".into()));
+        return Err(TemplateError::Invalid(
+            "template name has no usable characters".into(),
+        ));
     }
     if let Err(error) = validate_slug(&slug) {
         return Err(TemplateError::Invalid(error.message));
@@ -445,7 +458,10 @@ mod tests {
         let templates = TemplateStore::new(&dir);
         templates.init().await.unwrap();
         assert_eq!(templates.list().unwrap().len(), 1);
-        assert_eq!(templates.get(DEFAULT_ID).unwrap().body, DEFAULT_ROUTE_TEMPLATE);
+        assert_eq!(
+            templates.get(DEFAULT_ID).unwrap().body,
+            DEFAULT_ROUTE_TEMPLATE
+        );
 
         let assignments = RouteTemplateStore::new(&dir);
         assignments.init().await.unwrap();

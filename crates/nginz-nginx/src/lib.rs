@@ -9,6 +9,7 @@
 //!     `FAIL <sha256>`, with any nginx error on the following lines.
 //!   - Rust only ever *reads* `active/` and `status/`.
 
+pub mod acme;
 pub mod spec;
 pub mod templates;
 
@@ -32,7 +33,7 @@ pub const DEFAULT_ROUTE_TEMPLATE: &str = include_str!("../../../templates/route_
 pub struct ConsoleVhost {
     /// Names that get their own console server block.
     pub names: Vec<String>,
-    /// Public port the console listens on (`NGINZ_HTTP_PORT`/`NGINZ_HTTPS_PORT`).
+    /// Public port the console listens on (80, or 443 when `tls` is true).
     pub port: u16,
     /// Host:port pairs whose server block already exists (a route on the same
     /// name and port); the console's `/` location is added there instead.
@@ -40,6 +41,31 @@ pub struct ConsoleVhost {
     pub tls: bool,
     pub cert: Option<String>,
     pub upstream: String,
+}
+
+/// Paths nginx uses for one certificate slug. Rejects path traversal.
+pub fn cert_paths(slug: &str) -> Result<(String, String), RenderError> {
+    cert_paths_at(Path::new("/config"), slug)
+}
+
+/// Paths nginx uses for one certificate slug under a configured volume root.
+pub fn cert_paths_at(config_dir: &Path, slug: &str) -> Result<(String, String), RenderError> {
+    nginz_domain::validate_slug(slug)
+        .map_err(|error| RenderError::Invalid(format!("certificate '{slug}': {error}")))?;
+    let live = config_dir.join("letsencrypt").join("live").join(slug);
+    Ok((
+        format!("{}/fullchain.pem", live.display()),
+        format!("{}/privkey.pem", live.display()),
+    ))
+}
+
+/// Has certbot issued a usable certificate for this slug?
+pub fn cert_ready(config_dir: &Path, slug: &str) -> bool {
+    if nginz_domain::validate_slug(slug).is_err() {
+        return false;
+    }
+    let live = config_dir.join("letsencrypt").join("live").join(slug);
+    live.join("fullchain.pem").is_file() && live.join("privkey.pem").is_file()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,48 +203,50 @@ pub fn validate_upstream_template(body: &str) -> Result<(), RenderError> {
 #[derive(Debug, Clone)]
 enum EntryOrigin {
     Route(Route, String),
-    Console {
-        host: String,
-        port: u16,
-        upstream: String,
-        tls: bool,
-        cert: Option<String>,
-    },
+    Console,
 }
 
 #[derive(Debug, Clone)]
-struct DispatchEntry {
+struct RawEntry {
+    /// `(port, host)` of the `server {}` block this entry belongs to.
+    server_key: (u16, String),
     pattern: String,
     suffix: &'static str,
     upstream: String,
     origin: EntryOrigin,
 }
 
-fn dispatch_entries(
+#[derive(Debug, Clone)]
+struct RenderedEntry {
+    key: String,
+    server_key: (u16, String),
+    pattern: String,
+    suffix: &'static str,
+    upstream: String,
+    upstream_body: Option<String>,
+    body: String,
+}
+
+fn console_entry(port: u16, host: &str, upstream: &str) -> RawEntry {
+    RawEntry {
+        server_key: (port, host.to_string()),
+        pattern: format!("{}\\|{}\\|", port, host_pattern(host)),
+        suffix: "",
+        upstream: upstream.to_string(),
+        origin: EntryOrigin::Console,
+    }
+}
+
+fn build_entries(
     routes: &[Route],
     console: Option<&ConsoleVhost>,
     assignments: &HashMap<String, String>,
-) -> Vec<DispatchEntry> {
-    let mut hosts = group_routes(routes);
-    if let Some(console) = console {
-        for host in &mut hosts {
-            if console
-                .merged
-                .iter()
-                .any(|target| target.host == host.host && target.port == host.port)
-                && !host.locations.iter().any(|location| location.path == "/")
-            {
-                host.locations.push(nginz_domain::Location {
-                    path: "/".to_string(),
-                    upstream: console.upstream.clone(),
-                    container: "nginz-control".to_string(),
-                });
-            }
-        }
-    }
-
+) -> Vec<RawEntry> {
     let mut entries = Vec::new();
-    for host in &hosts {
+    let mut claimed: std::collections::BTreeSet<(u16, String, String)> =
+        std::collections::BTreeSet::new();
+
+    for host in group_routes(routes) {
         for location in &host.locations {
             let suffix = if location.path == "/" {
                 ""
@@ -237,15 +265,10 @@ fn dispatch_entries(
                         .unwrap_or_else(|| templates::DEFAULT_ID.to_string());
                     EntryOrigin::Route(route.clone(), template_id)
                 }
-                None => EntryOrigin::Console {
-                    host: host.host.clone(),
-                    port: host.port,
-                    upstream: location.upstream.clone(),
-                    tls: host.tls,
-                    cert: host.cert.clone(),
-                },
+                None => EntryOrigin::Console,
             };
-            entries.push(DispatchEntry {
+            entries.push(RawEntry {
+                server_key: (host.port, host.host.clone()),
                 pattern: format!(
                     "{}\\|{}\\|{}",
                     host.port,
@@ -256,75 +279,98 @@ fn dispatch_entries(
                 upstream: location.upstream.clone(),
                 origin,
             });
+            claimed.insert((host.port, host.host.clone(), location.path.clone()));
         }
     }
+
     if let Some(console) = console {
+        for target in &console.merged {
+            if claimed.insert((target.port, target.host.clone(), "/".to_string())) {
+                entries.push(console_entry(target.port, &target.host, &console.upstream));
+            }
+        }
         for name in &console.names {
-            entries.push(DispatchEntry {
-                pattern: format!("{}\\|{}\\|", console.port, host_pattern(name)),
-                suffix: "",
-                upstream: console.upstream.clone(),
-                origin: EntryOrigin::Console {
-                    host: name.clone(),
-                    port: console.port,
-                    upstream: console.upstream.clone(),
-                    tls: console.tls,
-                    cert: console.cert.clone(),
-                },
-            });
+            entries.push(console_entry(console.port, name, &console.upstream));
         }
     }
-    entries.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()).then(a.pattern.cmp(&b.pattern)));
+
+    entries.sort_by(|a, b| {
+        b.pattern
+            .len()
+            .cmp(&a.pattern.len())
+            .then(a.pattern.cmp(&b.pattern))
+    });
     entries
 }
 
-/// Render the complete nginx configuration from discovered routes, their
-/// per-route template assignments, and the optional console vhost.
-///
-/// `lookup` returns `(directives, upstream_body)` for a template id. Keeping it
-/// as a callback avoids coupling rendering to disk storage.
-pub fn render_routes(
+/// TLS settings per `(port, host)` server block, derived from route labels and
+/// the console vhost. A cert is only rendered once certbot has issued it.
+fn server_tls(
     routes: &[Route],
-    assignments: &HashMap<String, String>,
-    lookup: &dyn Fn(&str) -> Result<(String, Option<String>), String>,
     console: Option<&ConsoleVhost>,
-) -> Result<String, RenderError> {
-    let entries = dispatch_entries(routes, console, assignments);
-    let mut out = String::new();
-    out.push_str("# nginz generated configuration - do not edit by hand\n");
-    out.push_str(&format!(
-        "# routes: {} in {} virtual host(s)\n",
-        routes.len(),
-        group_routes(routes).len()
-    ));
-    if let Some(console) = console {
-        if !console.names.is_empty() {
-            out.push_str("# admin console vhost: yes\n");
-        }
-        if !console.merged.is_empty() {
-            out.push_str(&format!(
-                "# admin console merged into: {}\n",
-                console
-                    .merged
-                    .iter()
-                    .map(|target| format!("{}:{}", target.host, target.port))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+) -> std::collections::BTreeMap<(u16, String), (bool, Option<String>)> {
+    let mut map = std::collections::BTreeMap::new();
+    for host in group_routes(routes) {
+        let entry = map
+            .entry((host.port, host.host.clone()))
+            .or_insert((false, None));
+        if host.tls {
+            entry.0 = true;
+            if entry.1.is_none() {
+                entry.1 = host.cert.clone();
+            }
         }
     }
-    // Shared http-level zones used by the GUI config maker. Declared once so
-    // `limit_req zone=nginz_per_ip` and `proxy_cache nginz_cache` work on any
-    // route without requiring custom nginx.conf edits.
-    out.push_str("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;\n");
-    out.push_str("proxy_cache_path /tmp/nginz_cache levels=1:2 keys_zone=nginz_cache:10m max_size=100m inactive=10m use_temp_path=off;\n\n");
+    if let Some(console) = console {
+        for target in &console.merged {
+            let entry = map
+                .entry((target.port, target.host.clone()))
+                .or_insert((false, None));
+            if console.tls {
+                entry.0 = true;
+                entry.1 = entry.1.clone().or_else(|| console.cert.clone());
+            }
+        }
+        for name in &console.names {
+            map.insert(
+                (console.port, name.clone()),
+                (console.tls, console.cert.clone()),
+            );
+        }
+    }
+    map
+}
 
-    let mut rendered_entries = Vec::with_capacity(entries.len());
+/// Everything the renderer needs beyond the discovered routes.
+pub struct RenderOptions<'a> {
+    pub assignments: &'a HashMap<String, String>,
+    /// Returns `(directives, upstream_body)` for a template id.
+    pub lookup: &'a dyn Fn(&str) -> Result<(String, Option<String>), String>,
+    pub console: Option<&'a ConsoleVhost>,
+    /// Plain HTTP listener port (always gets a fallback server for ACME HTTP-01).
+    pub http_port: u16,
+    /// Shared config volume root as seen by nginx.
+    pub config_dir: &'a Path,
+    /// Returns true when a certificate slug is ready for TLS rendering.
+    pub cert_ready: &'a dyn Fn(&str) -> bool,
+}
+
+/// Render the complete nginx configuration from discovered routes, their
+/// per-route template assignments, the console vhost and certificate
+/// readiness. This container is the public edge: every `(port, host)` gets its
+/// own `server {}` block, and dispatch uses `$server_port`, never a
+/// client-supplied forwarded header.
+pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<String, RenderError> {
+    let entries = build_entries(routes, options.console, options.assignments);
+    let tls_by_server = server_tls(routes, options.console);
+    let mut rendered = Vec::with_capacity(entries.len());
+    let mut servers: std::collections::BTreeSet<(u16, String)> = std::collections::BTreeSet::new();
+
     for (index, entry) in entries.iter().enumerate() {
         let key = format!("nginz_route_{index}");
         let (body, upstream_body) = match &entry.origin {
             EntryOrigin::Route(route, template_id) => {
-                let (body, upstream_body) = lookup(template_id).map_err(|error| {
+                let (body, upstream_body) = (options.lookup)(template_id).map_err(|error| {
                     RenderError::Invalid(format!(
                         "route '{}': template '{}': {error}",
                         route.id, template_id
@@ -360,31 +406,84 @@ pub fn render_routes(
                 };
                 (rendered, rendered_upstream)
             }
-            EntryOrigin::Console {
-                host,
-                port,
-                upstream,
-                tls,
-                cert,
-            } => {
+            EntryOrigin::Console => {
+                let (tls, cert) = tls_by_server
+                    .get(&entry.server_key)
+                    .cloned()
+                    .unwrap_or((false, None));
                 let ctx = RouteTemplateCtx {
                     id: "console",
                     container: "nginz-control",
-                    host,
-                    port: *port,
+                    host: &entry.server_key.1,
+                    port: entry.server_key.0,
                     upstream_port: 8090,
                     path: "/",
-                    tls: *tls,
+                    tls,
                     cert: cert.as_deref(),
-                    upstream,
+                    upstream: &entry.upstream,
                     upstream_name: &key,
                     key: &key,
                 };
                 (render_fragment(DEFAULT_ROUTE_TEMPLATE, &ctx, false)?, None)
             }
         };
-        out.push_str(&format!("upstream {key} {{\n"));
-        match &upstream_body {
+        servers.insert(entry.server_key.clone());
+        rendered.push(RenderedEntry {
+            key,
+            server_key: entry.server_key.clone(),
+            pattern: entry.pattern.clone(),
+            suffix: entry.suffix,
+            upstream: entry.upstream.clone(),
+            upstream_body,
+            body,
+        });
+    }
+
+    let mut out = String::new();
+    out.push_str("# nginz generated configuration - do not edit by hand\n");
+    out.push_str(&format!(
+        "# routes: {} in {} virtual host(s)\n",
+        routes.len(),
+        group_routes(routes).len()
+    ));
+    if let Some(console) = options.console {
+        if !console.names.is_empty() {
+            out.push_str("# admin console vhost: yes\n");
+        }
+        if !console.merged.is_empty() {
+            out.push_str(&format!(
+                "# admin console merged into: {}\n",
+                console
+                    .merged
+                    .iter()
+                    .map(|target| format!("{}:{}", target.host, target.port))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    // Shared http-level zones used by the GUI config maker. Declared once so
+    // `limit_req zone=nginz_per_ip` and `proxy_cache nginz_cache` work on any
+    // route without requiring custom nginx.conf edits.
+    out.push_str("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;\n");
+    out.push_str("proxy_cache_path /tmp/nginz_cache levels=1:2 keys_zone=nginz_cache:10m max_size=100m inactive=10m use_temp_path=off;\n\n");
+
+    // `$server_port` is the listener that accepted the request, so routes on
+    // the same host at different public ports stay distinct. No client header
+    // can influence routing.
+    out.push_str("map \"$server_port|$host|$request_uri\" $nginz_route {\n");
+    out.push_str("    default \"nginz_not_found\";\n");
+    for entry in &rendered {
+        out.push_str(&format!(
+            "    ~^{}{} {};\n",
+            entry.pattern, entry.suffix, entry.key
+        ));
+    }
+    out.push_str("}\n\n");
+
+    for entry in &rendered {
+        out.push_str(&format!("upstream {} {{\n", entry.key));
+        match &entry.upstream_body {
             Some(upstream) => {
                 for line in upstream.lines() {
                     if !line.trim().is_empty() {
@@ -397,40 +496,98 @@ pub fn render_routes(
             None => out.push_str(&format!("    server {};\n", entry.upstream)),
         }
         out.push_str("}\n\n");
-        rendered_entries.push((key, entry.pattern.as_str(), entry.suffix, body));
     }
 
-    out.push_str("map \"$nginz_forwarded_port|$host|$request_uri\" $nginz_route {\n");
-    out.push_str("    default \"nginz_not_found\";\n");
-    for (key, pattern, suffix, _) in &rendered_entries {
-        out.push_str(&format!("    ~^{pattern}{suffix} {key};\n"));
+    // One fallback server per published port: serves ACME HTTP-01 challenges
+    // and returns 404 for unknown hosts/paths. If a TLS certificate is ready
+    // on a port, the fallback must also be TLS; otherwise nginx would use a
+    // plain default server for TLS handshakes.
+    let mut ports: std::collections::BTreeSet<u16> =
+        servers.iter().map(|(port, _)| *port).collect();
+    ports.insert(options.http_port);
+    for port in ports {
+        let fallback_cert = servers
+            .iter()
+            .filter(|(server_port, _)| *server_port == port)
+            .filter_map(|server_key| tls_by_server.get(server_key))
+            .find_map(|(wants_tls, cert)| {
+                wants_tls
+                    .then(|| cert.as_deref())
+                    .flatten()
+                    .filter(|slug| (options.cert_ready)(slug))
+            });
+        out.push_str("server {\n");
+        if fallback_cert.is_some() {
+            out.push_str(&format!("    listen {port} ssl default_server;\n"));
+        } else {
+            out.push_str(&format!("    listen {port} default_server;\n"));
+        }
+        out.push_str("    server_name _;\n");
+        if let Some(cert) = fallback_cert {
+            let (fullchain, privkey) = cert_paths_at(options.config_dir, cert)?;
+            out.push_str(&format!("    ssl_certificate {fullchain};\n"));
+            out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
+        }
+        out.push_str("    location ^~ /.well-known/acme-challenge/ {\n");
+        out.push_str("        root /config/acme/www;\n");
+        out.push_str("    }\n");
+        out.push_str("    location / {\n");
+        out.push_str("        return 404;\n");
+        out.push_str("    }\n");
+        out.push_str("}\n\n");
     }
-    out.push_str("}\n\n");
 
-    // Each route's directives run in a real named `location`, not inside an
+    // Every route's directives run in a real named `location`, not inside an
     // `if` block: nginx only allows a small subset of directives in `if in
     // location` (proxy_http_version, timeouts, allow/deny, add_header, etc.
     // are all rejected there). `try_files` expands `@$nginz_route` to dispatch
     // to the selected named location without any `if`.
-    out.push_str("server {\n");
-    out.push_str("    listen 8080 default_server;\n");
-    out.push_str("    server_name _;\n\n");
-    out.push_str("    location / {\n");
-    out.push_str("        try_files /dev/null/nginz-route @$nginz_route;\n");
-    out.push_str("    }\n\n");
-    out.push_str("    location @nginz_not_found {\n");
-    out.push_str("        return 404;\n");
-    out.push_str("    }\n");
-    for (key, _, _, body) in &rendered_entries {
-        out.push_str(&format!("\n    location @{key} {{\n"));
-        for line in body.lines() {
-            out.push_str("        ");
-            out.push_str(line.trim_start());
-            out.push('\n');
+    for (port, host) in &servers {
+        let (wants_tls, cert) = tls_by_server
+            .get(&(*port, host.clone()))
+            .cloned()
+            .unwrap_or((false, None));
+        let tls = wants_tls
+            && cert
+                .as_deref()
+                .is_some_and(|slug| (options.cert_ready)(slug));
+
+        out.push_str("server {\n");
+        if tls {
+            out.push_str(&format!("    listen {port} ssl;\n"));
+        } else {
+            out.push_str(&format!("    listen {port};\n"));
         }
+        out.push_str(&format!("    server_name {host};\n"));
+        if tls {
+            let cert = cert.as_deref().unwrap_or_default();
+            let (fullchain, privkey) = cert_paths_at(options.config_dir, cert)?;
+            out.push_str(&format!("    ssl_certificate {fullchain};\n"));
+            out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
+        }
+        out.push_str("    location ^~ /.well-known/acme-challenge/ {\n");
+        out.push_str("        root /config/acme/www;\n");
+        out.push_str("    }\n\n");
+        out.push_str("    location / {\n");
+        out.push_str("        try_files /dev/null/nginz-route @$nginz_route;\n");
+        out.push_str("    }\n\n");
+        out.push_str("    location @nginz_not_found {\n");
+        out.push_str("        return 404;\n");
         out.push_str("    }\n");
+        for entry in rendered
+            .iter()
+            .filter(|entry| entry.server_key == (*port, host.clone()))
+        {
+            out.push_str(&format!("\n    location @{} {{\n", entry.key));
+            for line in entry.body.lines() {
+                out.push_str("        ");
+                out.push_str(line.trim_start());
+                out.push('\n');
+            }
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n\n");
     }
-    out.push_str("}\n");
     Ok(out)
 }
 
@@ -439,9 +596,14 @@ pub fn render_routes(
 pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String, RenderError> {
     render_routes(
         routes,
-        &HashMap::new(),
-        &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
-        console,
+        &RenderOptions {
+            assignments: &HashMap::new(),
+            lookup: &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+            console,
+            http_port: 80,
+            config_dir: Path::new("/config"),
+            cert_ready: &|_| false,
+        },
     )
 }
 
@@ -572,7 +734,8 @@ mod tests {
     #[test]
     fn renders_server_block() {
         let config = render(&[route()], None).unwrap();
-        assert!(config.contains("listen 8080 default_server;"));
+        assert!(config.contains("listen 80 default_server;"));
+        assert!(config.contains("listen 80;\n    server_name api.example.com;"));
         assert!(config.contains(r"80\|api\.example\.com\|/"));
         assert!(config.contains("server api:8080;"));
         assert!(config.contains("proxy_pass http://nginz_route_0;"));
@@ -584,19 +747,40 @@ mod tests {
         custom.host = "10.0.0.7".into();
         custom.port = 37002;
         let config = render(&[custom], None).unwrap();
-        assert!(config.contains("listen 8080 default_server;"));
+        assert!(config.contains("listen 80 default_server;"));
+        assert!(config.contains("listen 37002;\n    server_name 10.0.0.7;"));
         assert!(config.contains(r"37002\|10\.0\.0\.7\|/"));
         assert!(config.contains("server api:8080;"));
     }
 
     #[test]
-    fn tls_route_uses_cert() {
+    fn tls_route_stays_http_only_until_cert_is_issued() {
         let mut r = route();
         r.tls = true;
+        r.port = 443;
         r.cert = Some("wildcard".into());
-        let config = render(&[r], None).unwrap();
-        assert!(config.contains(r"80\|api\.example\.com\|/"));
+        let config = render(&[r.clone()], None).unwrap();
+        assert!(config.contains(r"443\|api\.example\.com\|/"));
         assert!(!config.contains("ssl_certificate"));
+        assert!(config.contains("listen 443;\n    server_name api.example.com;"));
+
+        let ready = render_routes(
+            &[r],
+            &RenderOptions {
+                assignments: &HashMap::new(),
+                lookup: &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+                console: None,
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|slug| slug == "wildcard",
+            },
+        )
+        .unwrap();
+        assert!(ready.contains("listen 443 ssl;\n    server_name api.example.com;"));
+        assert!(ready.contains("ssl_certificate /config/letsencrypt/live/wildcard/fullchain.pem;"));
+        assert!(
+            ready.contains("ssl_certificate_key /config/letsencrypt/live/wildcard/privkey.pem;")
+        );
     }
 
     #[test]
@@ -609,6 +793,7 @@ mod tests {
 
         let config = render(&[route(), second], None).unwrap();
         assert_eq!(config.matches("server_name _;").count(), 1);
+        assert_eq!(config.matches("server_name api.example.com;").count(), 1);
         assert!(config.contains(r"80\|api\.example\.com\|/admin"));
         assert!(config.contains("server api-admin:8080;"));
     }
@@ -634,15 +819,27 @@ mod tests {
     fn console_vhost_can_terminate_tls() {
         let console = ConsoleVhost {
             names: vec!["nginz.example.com".into()],
-            port: 80,
+            port: 443,
             merged: vec![],
             tls: true,
             cert: Some("wildcard".into()),
             upstream: "nginz-control:8090".into(),
         };
-        let config = render(&[], Some(&console)).unwrap();
-        assert!(config.contains(r"80\|nginz\.example\.com\|"));
-        assert!(!config.contains("ssl_certificate"));
+        let config = render_routes(
+            &[],
+            &RenderOptions {
+                assignments: &HashMap::new(),
+                lookup: &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+                console: Some(&console),
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|slug| slug == "wildcard",
+            },
+        )
+        .unwrap();
+        assert!(config.contains(r"443\|nginz\.example\.com\|"));
+        assert!(config.contains("listen 443 ssl;\n    server_name nginz.example.com;"));
+        assert!(config.contains("ssl_certificate /config/letsencrypt/live/wildcard/fullchain.pem;"));
         assert!(!config.contains("return 301 https://$host$request_uri;"));
     }
 
@@ -680,15 +877,20 @@ mod tests {
         assignments.insert("api".to_string(), "custom".to_string());
         let config = render_routes(
             &[route(), second],
-            &assignments,
-            &|id| match id {
-                "custom" => Ok((
-                    "proxy_pass http://{{ upstream_name }};\nproxy_read_timeout 120s;".into(),
-                    Some("    server custom-backend:9000;\n".into()),
-                )),
-                _ => Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+            &RenderOptions {
+                assignments: &assignments,
+                lookup: &|id| match id {
+                    "custom" => Ok((
+                        "proxy_pass http://{{ upstream_name }};\nproxy_read_timeout 120s;".into(),
+                        Some("    server custom-backend:9000;\n".into()),
+                    )),
+                    _ => Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+                },
+                console: None,
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|_| false,
             },
-            None,
         )
         .unwrap();
         assert!(config.contains("proxy_read_timeout 120s;"));
@@ -707,14 +909,33 @@ mod tests {
     #[test]
     fn dispatch_uses_named_locations_not_if_blocks() {
         let config = render(&[route()], None).unwrap();
-        assert!(config.contains("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;"));
+        assert!(
+            config.contains("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;")
+        );
         assert!(config.contains("proxy_cache_path /tmp/nginz_cache"));
+        assert!(config.contains("map \"$server_port|$host|$request_uri\" $nginz_route {"));
         assert!(config.contains("    default \"nginz_not_found\";\n"));
         assert!(config.contains("        try_files /dev/null/nginz-route @$nginz_route;"));
         assert!(config.contains("    location @nginz_not_found {\n        return 404;\n    }"));
         assert!(config.contains("    location @nginz_route_0 {\n"));
         assert!(config.contains("        proxy_http_version 1.1;\n"));
+        assert!(config.contains("location ^~ /.well-known/acme-challenge/"));
+        assert!(config.contains("root /config/acme/www;"));
         assert!(!config.contains("if ($nginz_route"));
+        assert!(!config.contains("$nginz_forwarded_port"));
+        assert!(!config.contains("$forwarded_proto"));
+    }
+
+    #[test]
+    fn same_host_on_different_ports_gets_separate_servers() {
+        let mut second = route();
+        second.port = 37002;
+        second.path = "/other".into();
+        second.upstream = "other:9000".into();
+        let config = render(&[route(), second], None).unwrap();
+        assert_eq!(config.matches("server_name api.example.com;").count(), 2);
+        assert!(config.contains("listen 80;\n    server_name api.example.com;"));
+        assert!(config.contains("listen 37002;\n    server_name api.example.com;"));
     }
 
     #[test]
@@ -730,9 +951,14 @@ mod tests {
         assert!(upstream_body.is_none());
         let config = render_routes(
             &[route()],
-            &HashMap::new(),
-            &|_| Ok((body.clone(), None)),
-            None,
+            &RenderOptions {
+                assignments: &HashMap::new(),
+                lookup: &|_| Ok((body.clone(), None)),
+                console: None,
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|_| false,
+            },
         )
         .unwrap();
         let location = config

@@ -13,19 +13,21 @@ import { AuthScreen } from "./pages/AuthScreen";
 import { Dashboard } from "./pages/Dashboard";
 import { LivePage } from "./pages/LivePage";
 import { RoutesPage } from "./pages/RoutesPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { TemplatesPage } from "./pages/TemplatesPage";
 import { requestsPerSecond } from "./viewmodels/selectors";
 import { TelemetryProvider, useTelemetry } from "./viewmodels/TelemetryContext";
 import { useHealthViewModel } from "./viewmodels/useHealthViewModel";
 import { useSessionViewModel } from "./viewmodels/useSessionViewModel";
 
-type Page = "overview" | "live" | "routes" | "templates";
+type Page = "overview" | "live" | "routes" | "templates" | "settings";
 
 const navigation: { id: Page; label: string; icon: IconName }[] = [
   { id: "overview", label: "Overview", icon: "overview" },
   { id: "live", label: "Live monitor", icon: "activity" },
   { id: "routes", label: "Routes", icon: "routes" },
   { id: "templates", label: "Templates", icon: "layers" },
+  { id: "settings", label: "Settings", icon: "settings" },
 ];
 
 function pageFromHash(): Page {
@@ -249,6 +251,7 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
           {page === "live" && <LivePage />}
           {page === "routes" && <RoutesPage />}
           {page === "templates" && <TemplatesPage />}
+          {page === "settings" && <SettingsPage />}
         </main>
       </div>
 

@@ -25,9 +25,11 @@ use tower_http::trace::TraceLayer;
 
 use crate::dto::{
     ApplyStatusDto, AssignRouteTemplateDto, CreateTemplateDto, CredentialsDto, HealthDto,
-    PreviewTemplateDto, ReconcileResponse, RoutesResponse, SessionDto, StatsResponse, TemplateDto,
-    TemplatePreviewDto, TemplatesResponse, UpdateTemplateDto, ValidateTemplateDto,
+    PreviewTemplateDto, ReconcileResponse, RoutesResponse, SessionDto, SettingsDto, StatsResponse,
+    TemplateDto, TemplatePreviewDto, TemplatesResponse, UpdateSettingsDto, UpdateTemplateDto,
+    ValidateTemplateDto,
 };
+use crate::settings::Settings;
 use crate::state::{AppState, AuthError, SESSION_COOKIE, SESSION_TTL_SECONDS};
 use nginz_nginx::templates::{TemplateError, DEFAULT_ID};
 
@@ -46,6 +48,7 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/stats/stream", get(stats_stream))
         .route("/api/reconcile", post(reconcile))
+        .route("/api/settings", get(settings_get).put(settings_update))
         .route("/api/templates", get(templates_list).post(templates_create))
         .route("/api/templates/builtin", get(template_builtin))
         .route("/api/templates/validate", post(template_validate))
@@ -198,16 +201,46 @@ async fn reconcile(State(state): State<Arc<AppState>>) -> Json<ReconcileResponse
     Json(ReconcileResponse { queued })
 }
 
+async fn settings_get(State(state): State<Arc<AppState>>) -> Json<SettingsDto> {
+    Json(state.settings_response().await)
+}
+
+async fn settings_update(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<UpdateSettingsDto>,
+) -> Result<Json<SettingsDto>, Response> {
+    let settings = Settings {
+        addresses: input.addresses,
+        console_tls: input.console_tls,
+        console_cert: input.console_cert,
+        acme_email: input.acme_email,
+        acme_staging: input.acme_staging,
+        acme_renew_days: input.acme_renew_days,
+        acme_dns_provider: input.acme_dns_provider,
+    };
+    let settings = settings
+        .normalized()
+        .map_err(|error| json_error(StatusCode::BAD_REQUEST, &error.to_string()))?;
+    state
+        .update_settings(settings, input.dns_credentials)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            eprintln!("nginz: failed to store settings: {error}");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store settings",
+            )
+        })
+}
+
 async fn route_template_assign(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(input): Json<AssignRouteTemplateDto>,
 ) -> Result<Json<RoutesResponse>, Response> {
     if let Some(template_id) = &input.template_id {
-        state
-            .templates
-            .get(template_id)
-            .map_err(template_error)?;
+        state.templates.get(template_id).map_err(template_error)?;
     }
     state
         .assignments
@@ -221,10 +254,7 @@ async fn route_template_assign(
 async fn templates_list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TemplatesResponse>, Response> {
-    state
-        .templates_response()
-        .map(Json)
-        .map_err(template_error)
+    state.templates_response().map(Json).map_err(template_error)
 }
 
 async fn template_builtin(State(state): State<Arc<AppState>>) -> Json<TemplateDto> {
@@ -255,10 +285,7 @@ async fn template_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<TemplateDto>, Response> {
-    state
-        .template_dto(&id)
-        .map(Json)
-        .map_err(template_error)
+    state.template_dto(&id).map(Json).map_err(template_error)
 }
 
 async fn templates_create(
@@ -271,7 +298,10 @@ async fn templates_create(
         .await
         .map_err(template_error)?;
     let _ = state.reconcile_tx.send(()).await;
-    Ok((StatusCode::CREATED, Json(state.template_dto(&record.id).map_err(template_error)?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.template_dto(&record.id).map_err(template_error)?),
+    ))
 }
 
 async fn template_update(
@@ -472,6 +502,7 @@ mod tests {
         templates.init().await.unwrap();
         let assignments = Arc::new(nginz_nginx::templates::RouteTemplateStore::new(dir));
         assignments.init().await.unwrap();
+        let settings = Arc::new(crate::settings::SettingsStore::load(dir).unwrap());
         let state = Arc::new(AppState::new(
             dir.to_path_buf(),
             "test".to_string(),
@@ -481,6 +512,7 @@ mod tests {
             credentials,
             templates,
             assignments,
+            settings,
         ));
         state.publish(
             &nginz_domain::Discovery {
@@ -637,6 +669,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_are_protected_and_credentials_are_redacted() {
+        let dir = temp_dir("settings");
+        let app = test_app(&dir).await;
+
+        let denied = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/settings", None, None))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let setup = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/setup",
+                None,
+                Some(json!({ "username": "admin", "password": PASSWORD })),
+            ))
+            .await
+            .unwrap();
+        let cookie = session_cookie_from(&setup);
+
+        let updated = app
+            .clone()
+            .oneshot(request(
+                Method::PUT,
+                "/api/settings",
+                Some(&cookie),
+                Some(json!({
+                    "addresses": "*.example.com",
+                    "console_tls": false,
+                    "console_cert": null,
+                    "acme_email": "admin@example.com",
+                    "acme_staging": true,
+                    "acme_renew_days": 30,
+                    "acme_dns_provider": "cloudflare",
+                    "dns_credentials": "dns_cloudflare_api_token = secret"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body = body_text(updated).await;
+        assert!(updated_body.contains("\"dns_credentials_configured\":true"));
+        assert!(!updated_body.contains("secret"));
+        assert!(!std::fs::read_to_string(dir.join("settings.json"))
+            .unwrap()
+            .contains("secret"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("acme/dns-credentials.ini")).unwrap(),
+            "dns_cloudflare_api_token = secret"
+        );
+
+        let invalid = app
+            .clone()
+            .oneshot(request(
+                Method::PUT,
+                "/api/settings",
+                Some(&cookie),
+                Some(json!({
+                    "addresses": "",
+                    "console_tls": true,
+                    "console_cert": null,
+                    "acme_email": null,
+                    "acme_staging": false,
+                    "acme_renew_days": 30,
+                    "acme_dns_provider": null
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn templates_are_protected_and_validated() {
         let dir = temp_dir("templates");
         let app = test_app(&dir).await;
@@ -722,7 +832,10 @@ mod tests {
             .unwrap();
         assert_eq!(assigned.status(), StatusCode::OK);
         let assigned_body = body_text(assigned).await;
-        assert!(assigned_body.contains("\"template_id\":\"custom\""), "assigned routes: {assigned_body}");
+        assert!(
+            assigned_body.contains("\"template_id\":\"custom\""),
+            "assigned routes: {assigned_body}"
+        );
 
         let delete_assigned = app
             .clone()
