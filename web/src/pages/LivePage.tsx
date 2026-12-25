@@ -1,21 +1,23 @@
 import { AreaChart } from "../components/AreaChart";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { Icon } from "../components/Icon";
 import { LiveBadge } from "../components/LiveBadge";
 import { PageHeader } from "../components/PageHeader";
 import { Sparkline } from "../components/Sparkline";
 import { StatCard } from "../components/StatCard";
+import { useNow } from "../hooks/useNow";
 import { formatBytes, formatClock, formatNumber, timeAgo } from "../lib/format";
 import { connectionPoints, containerMetricSeries, requestRatePoints } from "../viewmodels/selectors";
 import { useTelemetry } from "../viewmodels/TelemetryContext";
 
 export function LivePage() {
-  const { live, latest, series, lastEventAt } = useTelemetry();
+  const { state, error, latest, series, lastEventAt } = useTelemetry();
+  const now = useNow();
   const nginx = latest?.nginx;
   const containers = latest?.containers ?? [];
   const ratePoints = requestRatePoints(series);
   const connectionSeries = connectionPoints(series);
   const rate = ratePoints.at(-1)?.value ?? 0;
-  const events = ratePoints.slice(-7).reverse();
 
   const connectionStates = [
     { label: "Active", value: nginx?.active ?? 0, accent: "teal" },
@@ -23,7 +25,17 @@ export function LivePage() {
     { label: "Writing", value: nginx?.writing ?? 0, accent: "violet" },
     { label: "Waiting", value: nginx?.waiting ?? 0, accent: "amber" },
   ];
-  const statePeak = Math.max(1, ...connectionStates.map((state) => state.value));
+  const statePeak = Math.max(1, ...connectionStates.map((item) => item.value));
+
+  const counters = [
+    ["Active connections", nginx?.active],
+    ["Accepted", nginx?.accepts],
+    ["Handled", nginx?.handled],
+    ["Total requests", nginx?.requests],
+    ["Reading", nginx?.reading],
+    ["Writing", nginx?.writing],
+    ["Waiting", nginx?.waiting],
+  ] as const;
 
   return (
     <div className="stack">
@@ -33,12 +45,14 @@ export function LivePage() {
         description="A direct window into nginx and the containers behind it, refreshed every two seconds."
         aside={
           <div className="header-meta">
-            <LiveBadge live={live} detail={timeAgo(lastEventAt)} />
+            <LiveBadge state={state} detail={timeAgo(lastEventAt ?? latest?.ts_ms, now)} />
             <span className="header-meta-divider" />
-            <span>SSE stream</span>
+            <span>{state === "live" ? "SSE stream" : state === "polling" ? "HTTP polling" : "waiting for data"}</span>
           </div>
         }
       />
+
+      <ErrorNotice error={error} title="Telemetry unavailable" />
 
       <div className="metric-grid">
         <StatCard
@@ -123,14 +137,14 @@ export function LivePage() {
             <span className="panel-icon"><Icon name="network" size={18} /></span>
           </div>
           <div className="state-list">
-            {connectionStates.map((state) => (
-              <div className="state-row" key={state.label}>
+            {connectionStates.map((item) => (
+              <div className="state-row" key={item.label}>
                 <div className="state-label">
-                  <i className={`legend-dot ${state.accent}`} /> {state.label}
+                  <i className={`legend-dot ${item.accent}`} /> {item.label}
                 </div>
-                <strong>{formatNumber(state.value)}</strong>
-                <span className={`meter meter-${state.accent}`}>
-                  <span style={{ width: `${(state.value / statePeak) * 100}%` }} />
+                <strong>{formatNumber(item.value)}</strong>
+                <span className={`meter meter-${item.accent}`}>
+                  <span style={{ width: `${(item.value / statePeak) * 100}%` }} />
                 </span>
               </div>
             ))}
@@ -202,30 +216,32 @@ export function LivePage() {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <span className="eyebrow">Stream log</span>
-            <h2>Recent samples</h2>
-            <p>The latest readings received from the telemetry stream.</p>
+            <span className="eyebrow">nginx stub_status</span>
+            <h2>Latest snapshot</h2>
+            <p>
+              {latest
+                ? `Sampled at ${formatClock(latest.ts_ms)} (${timeAgo(latest.ts_ms, now)}) from ${containers.length} container stat(s).`
+                : "No nginx snapshot received yet."}
+            </p>
           </div>
-          <LiveBadge live={live} size="sm" />
+          <LiveBadge state={state} size="sm" />
         </div>
-        <div className="event-feed">
-          {events.length === 0 ? (
-            <p className="muted">No samples received yet.</p>
-          ) : (
-            events.map((event, index) => {
-              const sample = series.find((item) => item.ts_ms === event.ts_ms);
-              return (
-                <div className={`event-row ${index === 0 ? "event-latest" : ""}`} key={event.ts_ms}>
-                  <span className="event-time">{formatClock(event.ts_ms)}</span>
-                  <span className="event-marker" />
-                  <span className="event-label">{index === 0 ? "Latest sample" : "Throughput"}</span>
-                  <strong>{event.value.toFixed(1)} req/s</strong>
-                  <span className="muted">{sample?.nginx?.active ?? 0} active · {sample?.containers.length ?? 0} services</span>
-                </div>
-              );
-            })
-          )}
-        </div>
+        {nginx ? (
+          <div className="snapshot-grid">
+            {counters.map(([label, value]) => (
+              <div className="snapshot-cell" key={label}>
+                <span>{label}</span>
+                <strong>{value === undefined ? "—" : formatNumber(value)}</strong>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="empty-state">
+            <span className="empty-icon"><Icon name="activity" size={24} /></span>
+            <strong>No stub_status data</strong>
+            <span className="muted">Check that nginx is reachable at the configured stats URL.</span>
+          </div>
+        )}
       </section>
     </div>
   );

@@ -1,5 +1,6 @@
-//! The nginx side of the Model: compile validated routes into configuration,
-//! hand it to the nginx container's agent, and read back the apply result.
+//! The nginx side of the Model: compile validated routes into a self-contained
+//! configuration using per-route templates, hand it to the nginx container's
+//! agent, and read back the apply result.
 //!
 //! Contract with the agent (see `nginx/agent.sh`):
 //!   - Rust writes `inbox/candidate.conf` atomically (tmp + rename).
@@ -13,15 +14,16 @@ pub mod templates;
 
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
-use nginz_domain::{group_routes, ConsoleTarget, Location, Route};
+use nginz_domain::{group_routes, ConsoleTarget, Route};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Compiled from `templates/dispatch.conf.j2` at build time so the control
+/// Compiled from `templates/route_default.conf.j2` at build time so the control
 /// binary is self-contained, and used as the seed for the default saved template.
-pub const DEFAULT_TEMPLATE: &str = include_str!("../../../templates/dispatch.conf.j2");
+pub const DEFAULT_ROUTE_TEMPLATE: &str = include_str!("../../../templates/route_default.conf.j2");
 
 /// The admin console, served by nginx on the deployment's addresses. This is
 /// not a label-derived route: it is deployment configuration, so it never
@@ -44,6 +46,8 @@ pub struct ConsoleVhost {
 pub enum RenderError {
     #[error("template: {0}")]
     Template(#[from] minijinja::Error),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// Deterministic identity for a rendered config. Used to skip redundant
@@ -80,32 +84,11 @@ fn host_pattern(host: &str) -> String {
         .unwrap_or_else(|| regex_escape(host))
 }
 
+/// Context passed to one per-route template. `body` renders inside the shared
+/// `location /` guarded by `$nginz_route`; `upstream_body` (when present)
+/// renders inside that route's `upstream <upstream_name> {}` block.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct DispatchEntry {
-    pub pattern: String,
-    pub suffix: &'static str,
-    pub upstream_name: String,
-    pub upstream: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct LocationCtx {
-    pub path: String,
-    pub upstream: String,
-    pub container: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct HostCtx {
-    pub host: String,
-    pub port: u16,
-    pub tls: bool,
-    pub cert: Option<String>,
-    pub locations: Vec<LocationCtx>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RouteCtx<'a> {
+pub struct RouteTemplateCtx<'a> {
     pub id: &'a str,
     pub container: &'a str,
     pub host: &'a str,
@@ -115,48 +98,107 @@ pub struct RouteCtx<'a> {
     pub tls: bool,
     pub cert: Option<&'a str>,
     pub upstream: &'a str,
+    pub upstream_name: &'a str,
+    pub key: &'a str,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ConsoleTargetCtx<'a> {
-    pub host: &'a str,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ConsoleCtx<'a> {
-    pub names: &'a [String],
-    pub port: u16,
-    pub tls: bool,
-    pub cert: Option<&'a str>,
-    pub upstream: &'a str,
-    pub merged: Vec<ConsoleTargetCtx<'a>>,
-}
-
-/// Everything a saved template may reference. Built once per render so the
-/// built-in and user-created templates share the exact same context.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RenderContext<'a> {
-    pub dispatch: Vec<DispatchEntry>,
-    pub hosts: Vec<HostCtx>,
-    pub routes: Vec<RouteCtx<'a>>,
-    pub console: Option<ConsoleCtx<'a>>,
-}
-
-fn environment<'a>(body: &'a str) -> Result<Environment<'a>, RenderError> {
+fn route_environment(body: &str) -> Result<Environment<'_>, RenderError> {
     let mut env = Environment::new();
-    // A missing/typo'd variable must abort the render, never emit `server_name ;`
     env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.add_template("dispatch", body)?;
+    env.add_template("route", body)?;
     env.add_function("regex_escape", regex_escape);
     env.add_function("host_pattern", host_pattern);
     Ok(env)
 }
 
-/// Build the template context for a set of discovered routes and the console.
-/// The console is merged into hosts that a route already owns on the console's
-/// port so templates see one virtual host, not two conflicting server blocks.
-pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> RenderContext<'a> {
+fn render_fragment(
+    body: &str,
+    ctx: &RouteTemplateCtx<'_>,
+    upstream_context: bool,
+) -> Result<String, RenderError> {
+    let env = route_environment(body)?;
+    let rendered = env
+        .get_template("route")?
+        .render(Serde(ctx))?
+        .trim()
+        .to_string();
+    // A route template is a fragment, never a whole nginx config. Reject
+    // block-level directives that would break the compiled-in skeleton.
+    // `server` is a legitimate directive inside an `upstream {}` block.
+    let forbidden: &[&str] = if upstream_context {
+        &["http", "events", "location", "upstream", "map"]
+    } else {
+        &["server", "http", "events", "location", "upstream", "map"]
+    };
+    for line in rendered.lines() {
+        let trimmed = line.trim_start();
+        if forbidden.iter().any(|keyword| {
+            trimmed
+                .strip_prefix(keyword)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('{'))
+        }) {
+            return Err(RenderError::Invalid(format!(
+                "route templates may only emit directives (found '{trimmed}')"
+            )));
+        }
+    }
+    Ok(rendered)
+}
+
+fn sample_ctx() -> RouteTemplateCtx<'static> {
+    RouteTemplateCtx {
+        id: "sample",
+        container: "sample",
+        host: "sample.example.com",
+        port: 80,
+        upstream_port: 8080,
+        path: "/",
+        tls: false,
+        cert: None,
+        upstream: "sample:8080",
+        upstream_name: "nginz_route_0",
+        key: "nginz_route_0",
+    }
+}
+
+/// Dry-run a route template against a representative sample context so syntax
+/// errors and typo'd variables are caught before the template is saved.
+pub fn validate_route_template(body: &str) -> Result<(), RenderError> {
+    render_fragment(body, &sample_ctx(), false)?;
+    Ok(())
+}
+
+/// Dry-run an `upstream {}` body fragment.
+pub fn validate_upstream_template(body: &str) -> Result<(), RenderError> {
+    render_fragment(body, &sample_ctx(), true)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+enum EntryOrigin {
+    Route(Route, String),
+    Console {
+        host: String,
+        port: u16,
+        upstream: String,
+        tls: bool,
+        cert: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DispatchEntry {
+    pattern: String,
+    suffix: &'static str,
+    upstream: String,
+    origin: EntryOrigin,
+}
+
+fn dispatch_entries(
+    routes: &[Route],
+    console: Option<&ConsoleVhost>,
+    assignments: &HashMap<String, String>,
+) -> Vec<DispatchEntry> {
     let mut hosts = group_routes(routes);
     if let Some(console) = console {
         for host in &mut hosts {
@@ -166,7 +208,7 @@ pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> Re
                 .any(|target| target.host == host.host && target.port == host.port)
                 && !host.locations.iter().any(|location| location.path == "/")
             {
-                host.locations.push(Location {
+                host.locations.push(nginz_domain::Location {
                     path: "/".to_string(),
                     upstream: console.upstream.clone(),
                     container: "nginz-control".to_string(),
@@ -175,7 +217,7 @@ pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> Re
         }
     }
 
-    let mut dispatch = Vec::new();
+    let mut entries = Vec::new();
     for host in &hosts {
         for location in &host.locations {
             let suffix = if location.path == "/" {
@@ -183,7 +225,27 @@ pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> Re
             } else {
                 "(?:/|\\?|$)"
             };
-            dispatch.push(DispatchEntry {
+            let origin = match routes.iter().find(|route| {
+                route.container == location.container
+                    && route.host == host.host
+                    && route.path == location.path
+            }) {
+                Some(route) => {
+                    let template_id = assignments
+                        .get(&route.id)
+                        .cloned()
+                        .unwrap_or_else(|| templates::DEFAULT_ID.to_string());
+                    EntryOrigin::Route(route.clone(), template_id)
+                }
+                None => EntryOrigin::Console {
+                    host: host.host.clone(),
+                    port: host.port,
+                    upstream: location.upstream.clone(),
+                    tls: host.tls,
+                    cert: host.cert.clone(),
+                },
+            };
+            entries.push(DispatchEntry {
                 pattern: format!(
                     "{}\\|{}\\|{}",
                     host.port,
@@ -191,92 +253,49 @@ pub fn context<'a>(routes: &'a [Route], console: Option<&'a ConsoleVhost>) -> Re
                     regex_escape(&location.path)
                 ),
                 suffix,
-                upstream_name: format!("nginz_route_{}", dispatch.len()),
                 upstream: location.upstream.clone(),
+                origin,
             });
         }
     }
     if let Some(console) = console {
         for name in &console.names {
-            dispatch.push(DispatchEntry {
+            entries.push(DispatchEntry {
                 pattern: format!("{}\\|{}\\|", console.port, host_pattern(name)),
                 suffix: "",
-                upstream_name: format!("nginz_route_{}", dispatch.len()),
                 upstream: console.upstream.clone(),
+                origin: EntryOrigin::Console {
+                    host: name.clone(),
+                    port: console.port,
+                    upstream: console.upstream.clone(),
+                    tls: console.tls,
+                    cert: console.cert.clone(),
+                },
             });
         }
     }
-    dispatch.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()));
-
-    let ctx = RenderContext {
-        dispatch,
-        hosts: hosts
-            .iter()
-            .map(|host| HostCtx {
-                host: host.host.clone(),
-                port: host.port,
-                tls: host.tls,
-                cert: host.cert.clone(),
-                locations: host
-                    .locations
-                    .iter()
-                    .map(|loc| LocationCtx {
-                        path: loc.path.clone(),
-                        upstream: loc.upstream.clone(),
-                        container: loc.container.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-        routes: routes
-            .iter()
-            .map(|route| RouteCtx {
-                id: &route.id,
-                container: &route.container,
-                host: &route.host,
-                port: route.port,
-                upstream_port: route.upstream_port,
-                path: &route.path,
-                tls: route.tls,
-                cert: route.cert.as_deref(),
-                upstream: &route.upstream,
-            })
-            .collect(),
-        console: console.map(|console| ConsoleCtx {
-            names: &console.names,
-            port: console.port,
-            tls: console.tls,
-            cert: console.cert.as_deref(),
-            upstream: &console.upstream,
-            merged: console
-                .merged
-                .iter()
-                .map(|target| ConsoleTargetCtx {
-                    host: &target.host,
-                    port: target.port,
-                })
-                .collect(),
-        }),
-    };
-    ctx
+    entries.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()).then(a.pattern.cmp(&b.pattern)));
+    entries
 }
 
-/// Render a saved (or built-in) template into one self-contained nginx config
-/// fragment. One file keeps the agent's swap atomic.
-pub fn render_template(
-    body: &str,
+/// Render the complete nginx configuration from discovered routes, their
+/// per-route template assignments, and the optional console vhost.
+///
+/// `lookup` returns `(directives, upstream_body)` for a template id. Keeping it
+/// as a callback avoids coupling rendering to disk storage.
+pub fn render_routes(
     routes: &[Route],
+    assignments: &HashMap<String, String>,
+    lookup: &dyn Fn(&str) -> Result<(String, Option<String>), String>,
     console: Option<&ConsoleVhost>,
 ) -> Result<String, RenderError> {
-    let ctx = context(routes, console);
-    let env = environment(body)?;
-
+    let entries = dispatch_entries(routes, console, assignments);
     let mut out = String::new();
     out.push_str("# nginz generated configuration - do not edit by hand\n");
     out.push_str(&format!(
         "# routes: {} in {} virtual host(s)\n",
         routes.len(),
-        ctx.hosts.len()
+        group_routes(routes).len()
     ));
     if let Some(console) = console {
         if !console.names.is_empty() {
@@ -296,43 +315,116 @@ pub fn render_template(
     }
     out.push('\n');
 
-    out.push_str(&env.get_template("dispatch")?.render(Serde(&ctx))?);
+    let mut rendered_entries = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let key = format!("nginz_route_{index}");
+        let (body, upstream_body) = match &entry.origin {
+            EntryOrigin::Route(route, template_id) => {
+                let (body, upstream_body) = lookup(template_id).map_err(|error| {
+                    RenderError::Invalid(format!(
+                        "route '{}': template '{}': {error}",
+                        route.id, template_id
+                    ))
+                })?;
+                let ctx = RouteTemplateCtx {
+                    id: &route.id,
+                    container: &route.container,
+                    host: &route.host,
+                    port: route.port,
+                    upstream_port: route.upstream_port,
+                    path: &route.path,
+                    tls: route.tls,
+                    cert: route.cert.as_deref(),
+                    upstream: &route.upstream,
+                    upstream_name: &key,
+                    key: &key,
+                };
+                let rendered = render_fragment(&body, &ctx, false).map_err(|error| {
+                    RenderError::Invalid(format!(
+                        "route '{}' template '{}': {error}",
+                        route.id, template_id
+                    ))
+                })?;
+                let rendered_upstream = match &upstream_body {
+                    Some(raw) => Some(render_fragment(raw, &ctx, true).map_err(|error| {
+                        RenderError::Invalid(format!(
+                            "route '{}' upstream template '{}': {error}",
+                            route.id, template_id
+                        ))
+                    })?),
+                    None => None,
+                };
+                (rendered, rendered_upstream)
+            }
+            EntryOrigin::Console {
+                host,
+                port,
+                upstream,
+                tls,
+                cert,
+            } => {
+                let ctx = RouteTemplateCtx {
+                    id: "console",
+                    container: "nginz-control",
+                    host,
+                    port: *port,
+                    upstream_port: 8090,
+                    path: "/",
+                    tls: *tls,
+                    cert: cert.as_deref(),
+                    upstream,
+                    upstream_name: &key,
+                    key: &key,
+                };
+                (render_fragment(DEFAULT_ROUTE_TEMPLATE, &ctx, false)?, None)
+            }
+        };
+        out.push_str(&format!("upstream {key} {{\n"));
+        match &upstream_body {
+            Some(upstream) => out.push_str(upstream),
+            None => out.push_str(&format!("    server {};\n", entry.upstream)),
+        }
+        out.push_str("}\n\n");
+        rendered_entries.push((key, entry.pattern.as_str(), entry.suffix, body));
+    }
+
+    out.push_str("map \"$nginz_forwarded_port|$host|$request_uri\" $nginz_route {\n");
+    out.push_str("    default \"\";\n");
+    for (key, pattern, suffix, _) in &rendered_entries {
+        out.push_str(&format!("    ~^{pattern}{suffix} {key};\n"));
+    }
+    out.push_str("}\n\n");
+
+    out.push_str("server {\n");
+    out.push_str("    listen 8080 default_server;\n");
+    out.push_str("    server_name _;\n\n");
+    out.push_str("    if ($nginz_route = \"\") {\n        return 404;\n    }\n\n");
+    out.push_str("    location / {\n");
+    for (key, _, _, body) in &rendered_entries {
+        out.push_str(&format!("        if ($nginz_route = \"{key}\") {{\n"));
+        for line in body.lines() {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("        }\n");
+    }
+    out.push_str("    }\n");
+    out.push_str("}\n");
     Ok(out)
 }
 
-/// Compile and dry-run a template against a representative sample context so
-/// syntax errors and typo'd variables are caught before the template is saved.
-/// Rendering is never applied to nginx — only `Applier::submit` can do that.
-pub fn validate_template(body: &str) -> Result<(), RenderError> {
-    let sample_route = Route {
-        id: "sample".into(),
-        container: "sample".into(),
-        host: "sample.example.com".into(),
-        port: 80,
-        upstream_port: 8080,
-        path: "/".into(),
-        tls: false,
-        cert: None,
-        upstream: "sample:8080".into(),
-    };
-    let sample_console = ConsoleVhost {
-        names: vec!["nginz.example.com".into()],
-        port: 80,
-        merged: vec![],
-        tls: false,
-        cert: None,
-        upstream: "nginz-control:8090".into(),
-    };
-    render_template(body, &[sample_route], Some(&sample_console))?;
-    Ok(())
-}
-
-/// Render using the compiled-in default template.
+/// Render with only the built-in default per-route template. Useful for tests
+/// and callers that have no assignments or saved templates.
 pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String, RenderError> {
-    render_template(DEFAULT_TEMPLATE, routes, console)
+    render_routes(
+        routes,
+        &HashMap::new(),
+        &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+        console,
+    )
 }
 
-/// Result of the last submission, as reported by the nginx-side agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyStatus {
     pub ok: bool,
@@ -376,8 +468,6 @@ impl Applier {
     }
 
     /// Atomically publish a candidate for the agent. Returns the content hash.
-    /// The temp file lives on the same volume as `inbox/`, so the rename is
-    /// atomic and the agent only ever observes complete files.
     pub fn submit(&self, content: &str) -> std::io::Result<String> {
         let hash = sha256_hex(content);
         fs::create_dir_all(self.inbox())?;
@@ -396,9 +486,7 @@ impl Applier {
 
     /// Development shortcut: with no nginx container to run the agent (for
     /// example `NGINZ_SOURCE=static`), install the candidate directly into
-    /// `active/` so the console has a configuration to display. The control
-    /// plane still never *owns* `active/` in a real deployment — the agent
-    /// does.
+    /// `active/` so the console has a configuration to display.
     pub fn install_direct(&self, content: &str) -> std::io::Result<()> {
         fs::create_dir_all(self.dir.join("active"))?;
         fs::create_dir_all(self.tmp_dir())?;
@@ -467,10 +555,11 @@ mod tests {
         assert!(config.contains("listen 8080 default_server;"));
         assert!(config.contains(r"80\|api\.example\.com\|/"));
         assert!(config.contains("server api:8080;"));
+        assert!(config.contains("proxy_pass http://nginz_route_0;"));
     }
 
     #[test]
-    fn custom_public_port_is_listened_on_directly() {
+    fn custom_public_port_is_in_dispatch_map() {
         let mut custom = route();
         custom.host = "10.0.0.7".into();
         custom.port = 37002;
@@ -518,7 +607,6 @@ mod tests {
         assert!(config.contains(r"80\|[^|]+\.example\.com\|"));
         assert!(config.contains(r"80\|192\.168\.1\.10\|"));
         assert!(config.contains("server nginz-control:8090;"));
-        // The console is deployment config, not a label-derived route.
         assert!(config.contains("# admin console vhost: yes"));
     }
 
@@ -559,6 +647,41 @@ mod tests {
         assert!(config.contains("server nginz-control:8090;"));
         assert!(config.contains("# admin console merged into: api.example.com"));
         assert!(!config.contains("# admin console vhost: yes"));
+    }
+
+    #[test]
+    fn per_route_assignment_changes_only_that_route() {
+        let mut second = route();
+        second.id = "web".into();
+        second.container = "web".into();
+        second.host = "web.example.com".into();
+        second.upstream = "web:3000".into();
+        let mut assignments = HashMap::new();
+        assignments.insert("api".to_string(), "custom".to_string());
+        let config = render_routes(
+            &[route(), second],
+            &assignments,
+            &|id| match id {
+                "custom" => Ok((
+                    "proxy_pass http://{{ upstream_name }};\nproxy_read_timeout 120s;".into(),
+                    Some("    server custom-backend:9000;\n".into()),
+                )),
+                _ => Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(config.contains("proxy_read_timeout 120s;"));
+        assert!(config.contains("server custom-backend:9000;"));
+        assert_eq!(config.matches("proxy_read_timeout 60s;").count(), 1);
+    }
+
+    #[test]
+    fn rejects_whole_config_directives_in_route_template() {
+        assert!(validate_route_template("server { listen 80; }").is_err());
+        assert!(validate_route_template("location / { return 200; }").is_err());
+        assert!(validate_route_template("proxy_pass http://{{ upstream_name }};").is_ok());
+        assert!(validate_route_template("proxy_pass http://{{ typo }};").is_err());
     }
 
     #[test]

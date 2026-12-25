@@ -4,4 +4,8 @@ import type { TemplateSourceDto } from "./TemplateSourceDto";
 /**
  * Summary of a saved config template (no body, for list/dropdown views).
  */
-export type TemplateSummaryDto = { id: string, name: string, hash: string, lines: number, updated_ms: number | null, source: TemplateSourceDto, };
+export type TemplateSummaryDto = { id: string, name: string, hash: string, lines: number, updated_ms: number | null, source: TemplateSourceDto, 
+/**
+ * How many discovered routes currently use this template.
+ */
+route_count: number, };

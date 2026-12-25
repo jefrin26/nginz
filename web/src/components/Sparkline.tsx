@@ -25,7 +25,7 @@ export function Sparkline({ values, height = 38, stroke = "var(--accent)", label
       preserveAspectRatio="none"
       style={{ height }}
       role="img"
-      aria-label={label}
+      aria-label={`${label}: latest ${values[values.length - 1].toFixed(1)}, peak ${Math.max(...values).toFixed(1)}`}
     >
       <defs>
         <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">

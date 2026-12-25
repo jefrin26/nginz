@@ -1,9 +1,10 @@
 # nginz
 
 A small, label-driven reverse proxy: **nginx as the data plane**, a **Rust
-control plane** that turns Podman labels into configuration, and a **read-only
-React admin console** for routes and live stats. The console has a dedicated
-live monitor fed by the stats stream, and remembers your light or dark theme.
+control plane** that turns Podman labels into configuration, and a **React admin
+console** for routes, per-route configuration templates and live stats. The
+console has a dedicated live monitor fed by the stats stream, and remembers your
+light or dark theme.
 
 It is deliberately not Traefik. There is no plugin system, no middleware
 stack, no ACME, no per-route metrics (yet), and no way to edit routes from the
@@ -77,8 +78,8 @@ nginz.upstream_port: "8080"
 
 Labels are immutable in the same sense as Traefik: `podman container update`
 does not change them, so changing a label means recreating the container.
-Keeping labels and the UI apart is what lets the UI stay read-only with a
-single writer.
+Routes stay read-only in the UI with Podman as the single writer; the console
+only edits saved config templates and which template each route uses.
 
 ### TLS
 
@@ -107,12 +108,20 @@ GET  /api/session         current auth state (public)
 POST /api/setup           first-run admin credential, bcrypt-hashed (public once)
 POST /api/login           create a cookie session (public)
 POST /api/logout          revoke the cookie session (public)
-GET  /api/routes          desired routes + rejected containers + render hash
-GET  /api/status          result of the last config apply
-GET  /api/stats           ring-buffer snapshot
-GET  /api/stats/stream    SSE, one `stats` event every 2s
-GET  /api/config          the configuration nginx is actually running
-POST /api/reconcile       ask for an immediate reconcile
+GET  /api/routes                    discovered routes (with template assignment) + issues + render hash
+PUT  /api/routes/{id}/template      assign a template to one route (or clear with null)
+GET  /api/templates                 saved templates + default template id
+GET  /api/templates/builtin         compiled-in default fragment
+GET  /api/templates/{id}            one template, including its body and GUI spec
+POST /api/templates                 create a template from raw body or GUI spec
+PUT  /api/templates/{id}            update a template
+DELETE /api/templates/{id}          delete an unused, non-default template
+POST /api/templates/validate        check raw route directives
+POST /api/templates/preview         compile a GUI spec into nginx directives
+GET  /api/status                    result of the last config apply
+GET  /api/stats                     ring-buffer snapshot
+GET  /api/stats/stream              SSE, one `stats` event every 2s
+POST /api/reconcile                 ask for an immediate reconcile
 ```
 
 **2. Rust ↔ nginx** — a filesystem protocol, because the two processes live in
@@ -130,20 +139,21 @@ candidate it: backs up `active/`, copies the candidate in, runs `nginx -t`,
 reloads on success, restores the backup on failure, and always writes a status
 line. A config that never validates never reaches the running server.
 
-**3. nginx ↔ template** — `templates/server.conf.j2`, one block per
-`(public port, host)` virtual host (routes sharing both become locations of
-the same server), rendered with `minijinja` in strict-undefined mode. It is a
-normal nginx config with variables, not a config DSL. Every value interpolated
-into it has already passed validation in `nginz-domain` (hosts, paths, slugs,
-container names), because nginx config is text and unvalidated text is config
-injection.
+**3. nginx ↔ template** — a compiled-in dispatch skeleton in
+`crates/nginz-nginx/src/lib.rs` plus one saved **per-route fragment** per route.
+Each fragment's `body` is rendered with `minijinja` in strict-undefined mode
+inside the shared `location /` dispatch (`if ($nginz_route = "nginz_route_N")`),
+and optional `upstream_body` replaces that route's `upstream {}` server list.
+Every value interpolated by the GUI compiler or by `nginz-domain` (hosts,
+paths, slugs, container names, header values) is validated first, because nginx
+config is text and unvalidated text is config injection.
 
 ## Correctness and failure behaviour
 
 - **Cache invariant.** Everything the control plane caches is rebuildable.
   Delete `/config` and the next reconcile regenerates it. Route truth is the
-  labels plus nginx's `active/`; nothing is persisted as a second source of
-  truth.
+  labels plus nginx's `active/`; the only intentional admin state on that
+  volume is the admin credential, saved templates and route→template assignments.
 - **Hash skip.** Rendered output is hashed; an unchanged hash means no write
   and no reload. A noisy discovery loop cannot hammer nginx.
 - **Debounce.** Discovery polls every 3s and `POST /api/reconcile` triggers an
@@ -248,32 +258,45 @@ in-memory and are revoked on restart.
 
 ### Templates
 
-The **Templates** page lets an authenticated admin create, edit, duplicate,
-delete and activate Minijinja templates that render the complete nginx config
-fragment. A dropdown lists every saved template and marks the active one; the
-Configuration page shows which template produced the active snapshot.
+There is no global active template. Templates are **per-route**: the
+**Routes** page has a **Configuration** dropdown on every row that picks which
+saved template that route uses (or leaves it on `default`). The **Templates**
+page lists all saved templates with their editor type and how many routes use
+them; the pencil icon opens the editor, **Create new** starts a template, and
+the trash icon deletes an unused, non-default template.
 
-New configurations can be created with either the **Script editor** or the
-guided **GUI builder**. The builder walks through basics, upstream pools,
-virtual hosts, locations, security, performance and a final review before
-creating the config. GUI templates retain their structured specification and
-generated script; editing the script intentionally converts the template to
-script-owned so manual changes are never overwritten by later GUI edits.
+The editor has a toggle between **Raw nginx config** and **GUI config maker**:
 
-Saved templates live at `/config/templates/<id>.json` (`{ "name", "body" }`)
-and `/config/active.template` holds the active id, both on the shared config
-volume. On first start, the compiled-in `templates/dispatch.conf.j2` is seeded
-as the `default` template. Templates are validated in two stages: Minijinja
-compiles and dry-runs them against a sample context before saving or
-activating, and `nginx -t` in the nginx container validates the rendered
-result before reload. An invalid template never replaces the running config.
+- **Raw nginx config** writes Minijinja route directives rendered inside
+  `location /` when `$nginz_route` selects the route. Whole-config directives
+  (`server`, `location`, `http`, `upstream`, `events`) are rejected.
+- **GUI config maker** edits a structured `RouteTemplateSpec` — target
+  (discovered upstream, fixed URL, static root, return, redirect), custom
+  upstream servers and balancing algorithm, proxy headers and timeouts,
+  caching, rate limits, allow/deny and auth rules, CORS, extra headers and
+  rewrites. The backend compiles it into validated `body` plus optional
+  `upstream_body`; the editor shows the compiled result live.
 
-Available template variables: `dispatch` (sorted `{pattern, suffix,
-upstream_name, upstream}` entries), `hosts` (virtual hosts with `locations`),
-`routes` (validated label routes), and `console` (console vhost or null), plus
-`regex_escape()` and `host_pattern()` helper functions. Undefined variables
-abort rendering. Because a template can emit any nginx directive, template
-management is admin-only configuration authority.
+Switching modes carries the compiled config into raw mode; raw edits that are
+not represented in the structured fields are replaced when saving from the GUI
+maker. Saving in raw mode clears a generated custom upstream block. Unsaved
+edits are guarded on mode switch and navigation.
+
+Templates are saved at `/config/templates/<id>.json`
+(`{ "name", "body", "upstream_body", "source", "spec" }`) and route assignments
+at `/config/route-templates.json` (`{ "<route_id>": "<template_id>" }`), both on
+the shared config volume. On first start, the compiled-in
+`templates/route_default.conf.j2` is seeded as the `default` template;
+`default` and any template assigned to a route cannot be deleted. Templates are
+validated in two stages: the control plane compiles/checks them before saving
+and `nginx -t` in the nginx container validates the rendered result before
+reload. An invalid template never replaces the running config.
+
+Raw template variables are per-route: `id`, `container`, `host`, `port`,
+`upstream_port`, `path`, `tls`, `cert`, `upstream`, `upstream_name`, `key`, plus
+`regex_escape()` and `host_pattern()`. Undefined variables abort rendering.
+Because a raw template can emit any route directive, template management is
+admin-only configuration authority.
 
 ### As systemd units (Quadlet)
 
@@ -384,7 +407,7 @@ crates/nginz-nginx      template rendering + saved templates, inbox/status proto
 crates/nginz-stats      stub_status parsing, sample ring buffer
 crates/nginz-api        DTOs, app state, axum router, SSE + admin auth
 crates/nginz-app        binary: config, reconcile + stats loops, serve
-templates/              compiled-in default nginx template (seeded on first start)
+templates/              compiled-in default per-route template (seeded on first start)
 nginx/                  nginx image: nginx.conf, entrypoint, reload agent
 control/                control-plane image (Rust + built React app)
 web/                    React admin console (Vite + TS + TanStack Query)

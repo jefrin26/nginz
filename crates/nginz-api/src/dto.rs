@@ -3,7 +3,7 @@
 //! bindings are generated from them (`ts-rs`), so the UI cannot drift.
 
 use nginz_domain::{ContainerStat, Issue, Route};
-use nginz_nginx::spec::{TemplateSource, TemplateSpec};
+use nginz_nginx::spec::{RouteTemplateSpec, TemplateSource};
 use nginz_stats::{NginxStats, Sample};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -37,6 +37,9 @@ pub struct RouteDto {
     pub tls: bool,
     pub cert: Option<String>,
     pub upstream: String,
+    /// Saved template assigned to this route (defaults to `default`).
+    pub template_id: String,
+    pub template_name: Option<String>,
 }
 
 impl From<&Route> for RouteDto {
@@ -50,8 +53,17 @@ impl From<&Route> for RouteDto {
             tls: route.tls,
             cert: route.cert.clone(),
             upstream: route.upstream.clone(),
+            template_id: nginz_nginx::templates::DEFAULT_ID.to_string(),
+            template_name: None,
         }
     }
+}
+
+/// Request body for assigning (or clearing, with `null`) a route's template.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AssignRouteTemplateDto {
+    pub template_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -180,13 +192,6 @@ pub struct HealthDto {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct ConfigDto {
-    pub hash: Option<String>,
-    pub content: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-#[ts(export)]
 pub struct ReconcileResponse {
     pub queued: bool,
 }
@@ -220,6 +225,9 @@ pub struct TemplateSummaryDto {
     #[ts(type = "number | null")]
     pub updated_ms: Option<u64>,
     pub source: TemplateSourceDto,
+    /// How many discovered routes currently use this template.
+    #[ts(type = "number")]
+    pub route_count: usize,
 }
 
 /// A saved config template including its Minijinja body.
@@ -229,13 +237,18 @@ pub struct TemplateDto {
     pub id: String,
     pub name: String,
     pub body: String,
+    #[ts(optional)]
+    pub upstream_body: Option<String>,
     pub hash: String,
     #[ts(type = "number")]
     pub lines: usize,
     #[ts(type = "number | null")]
     pub updated_ms: Option<u64>,
     pub source: TemplateSourceDto,
-    pub spec: Option<TemplateSpec>,
+    pub spec: Option<RouteTemplateSpec>,
+    /// How many discovered routes currently use this template.
+    #[ts(type = "number")]
+    pub route_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
@@ -261,11 +274,13 @@ impl From<nginz_nginx::templates::TemplateRecord> for TemplateDto {
             id: record.id,
             name: record.name,
             body: record.body,
+            upstream_body: record.upstream_body,
             hash: record.hash,
             lines: record.lines,
             updated_ms: record.updated_ms,
             source: record.source.into(),
             spec: record.spec,
+            route_count: 0,
         }
     }
 }
@@ -279,6 +294,7 @@ impl From<&TemplateDto> for TemplateSummaryDto {
             lines: template.lines,
             updated_ms: template.updated_ms,
             source: template.source,
+            route_count: template.route_count,
         }
     }
 }
@@ -286,7 +302,7 @@ impl From<&TemplateDto> for TemplateSummaryDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TemplatesResponse {
-    pub active: String,
+    pub default_template_id: String,
     pub templates: Vec<TemplateSummaryDto>,
 }
 
@@ -297,7 +313,7 @@ pub struct CreateTemplateDto {
     #[ts(optional)]
     pub body: Option<String>,
     #[ts(optional)]
-    pub spec: Option<TemplateSpec>,
+    pub spec: Option<RouteTemplateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -307,7 +323,7 @@ pub struct UpdateTemplateDto {
     #[ts(optional)]
     pub body: Option<String>,
     #[ts(optional)]
-    pub spec: Option<TemplateSpec>,
+    pub spec: Option<RouteTemplateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -319,11 +335,13 @@ pub struct ValidateTemplateDto {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PreviewTemplateDto {
-    pub spec: TemplateSpec,
+    pub spec: RouteTemplateSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TemplatePreviewDto {
     pub body: String,
+    #[ts(optional)]
+    pub upstream_body: Option<String>,
 }

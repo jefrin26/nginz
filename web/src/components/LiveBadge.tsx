@@ -1,17 +1,35 @@
+import type { TelemetryState } from "../viewmodels/TelemetryContext";
+
 type Props = {
-  live: boolean;
+  state: TelemetryState;
   detail?: string;
   size?: "sm" | "md";
 };
 
-export function LiveBadge({ live, detail, size = "md" }: Props) {
+const labels: Record<TelemetryState, string> = {
+  live: "Live",
+  reconnecting: "Reconnecting",
+  polling: "Polling",
+  stale: "Stale",
+  connecting: "Connecting",
+};
+
+const titles: Record<TelemetryState, string> = {
+  live: "Receiving telemetry over the Server-Sent Events stream",
+  reconnecting: "SSE stream dropped; reconnecting to /api/stats/stream",
+  polling: "SSE unavailable; fetching /api/stats every 5 seconds",
+  stale: "No fresh telemetry in the last 12 seconds",
+  connecting: "Establishing telemetry connection",
+};
+
+export function LiveBadge({ state, detail, size = "md" }: Props) {
   return (
     <span
-      className={`live-badge ${live ? "is-live" : "is-polling"} live-badge-${size}`}
-      title={live ? "Streaming telemetry over Server-Sent Events" : "Telemetry is being polled from the API"}
+      className={`live-badge state-${state} live-badge-${size}`}
+      title={titles[state]}
     >
       <span className="live-dot" />
-      {live ? "Live" : "Polling"}
+      {labels[state]}
       {detail && <span className="live-detail">{detail}</span>}
     </span>
   );

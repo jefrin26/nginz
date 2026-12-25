@@ -24,7 +24,13 @@ export type IconName =
   | "logout"
   | "pulse"
   | "link"
-  | "layers";
+  | "layers"
+  | "edit"
+  | "trash"
+  | "plus"
+  | "close"
+  | "code"
+  | "sliders";
 
 const paths: Record<IconName, ReactNode> = {
   overview: (
@@ -143,6 +149,28 @@ const paths: Record<IconName, ReactNode> = {
     <>
       <path d="m12 3 9 5-9 5-9-5 9-5Z" />
       <path d="m3 12 9 5 9-5M3 16l9 5 9-5" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14" />
+      <path d="M10 11v5M14 11v5" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  close: <path d="M18 6 6 18M6 6l12 12" />,
+  code: <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16" />,
+  sliders: (
+    <>
+      <path d="M4 7h8M16 7h4M4 17h4M12 17h8" />
+      <circle cx="14" cy="7" r="2" />
+      <circle cx="10" cy="17" r="2" />
     </>
   ),
 };

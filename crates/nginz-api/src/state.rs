@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nginz_domain::Discovery;
-use nginz_nginx::templates::TemplateStore;
+use nginz_nginx::templates::{RouteTemplateStore, TemplateError, TemplateStore, DEFAULT_ID};
 use nginz_stats::{now_ms, StatsStore};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -30,7 +30,8 @@ use tokio::sync::{mpsc, RwLock};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 use crate::dto::{
-    ApplyStatusDto, ConfigDto, HealthDto, RouteDto, RoutesResponse, SampleDto, StatsResponse,
+    ApplyStatusDto, HealthDto, RouteDto, RoutesResponse, SampleDto, StatsResponse, TemplateDto,
+    TemplateSummaryDto, TemplatesResponse,
 };
 
 pub const SESSION_COOKIE: &str = "nginz_session";
@@ -56,6 +57,7 @@ pub struct AppState {
     pub credentials: Arc<CredentialStore>,
     pub sessions: Arc<SessionStore>,
     pub templates: Arc<TemplateStore>,
+    pub assignments: Arc<RouteTemplateStore>,
     pub version: &'static str,
 }
 
@@ -288,6 +290,7 @@ impl AppState {
         reconcile_tx: mpsc::Sender<()>,
         credentials: Arc<CredentialStore>,
         templates: Arc<TemplateStore>,
+        assignments: Arc<RouteTemplateStore>,
     ) -> Self {
         Self {
             published: ArcSwap::from_pointee(Published::default()),
@@ -300,14 +303,43 @@ impl AppState {
             credentials,
             sessions: Arc::new(SessionStore::new()),
             templates,
+            assignments,
             version: env!("CARGO_PKG_VERSION"),
         }
     }
 
+    fn template_names(&self) -> HashMap<String, String> {
+        self.templates
+            .list()
+            .map(|records| {
+                records
+                    .into_iter()
+                    .map(|record| (record.id, record.name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Replace the published discovery snapshot (reconcile task only).
     pub fn publish(&self, discovery: &Discovery, render_hash: Option<String>) {
+        let assignments = self.assignments.all();
+        let names = self.template_names();
+        let routes = discovery
+            .routes
+            .iter()
+            .map(|route| {
+                let mut dto = RouteDto::from(route);
+                let template_id = assignments
+                    .get(&route.id)
+                    .cloned()
+                    .unwrap_or_else(|| DEFAULT_ID.to_string());
+                dto.template_name = names.get(&template_id).cloned();
+                dto.template_id = template_id;
+                dto
+            })
+            .collect();
         let published = Published {
-            routes: discovery.routes.iter().map(RouteDto::from).collect(),
+            routes,
             issues: discovery
                 .issues
                 .iter()
@@ -338,8 +370,26 @@ impl AppState {
             Some(ms) => now_ms().saturating_sub(ms) > self.stale_after_ms,
             None => true,
         };
+        // Re-read assignments on every response so a template selection is
+        // visible immediately, before the asynchronous reconcile completes.
+        let assignments = self.assignments.all();
+        let names = self.template_names();
+        let routes = published
+            .routes
+            .iter()
+            .map(|route| {
+                let mut enriched = route.clone();
+                let template_id = assignments
+                    .get(&route.id)
+                    .cloned()
+                    .unwrap_or_else(|| DEFAULT_ID.to_string());
+                enriched.template_name = names.get(&template_id).cloned();
+                enriched.template_id = template_id;
+                enriched
+            })
+            .collect();
         RoutesResponse {
-            routes: published.routes.clone(),
+            routes,
             issues: published.issues.clone(),
             render_hash: published.render_hash.clone(),
             last_reconcile_ms: published.last_reconcile_ms,
@@ -372,18 +422,50 @@ impl AppState {
         }
     }
 
-    /// The configuration nginx is actually running. The hash is computed from
-    /// the content itself so the UI never pairs a config body with a
-    /// mismatched (merely desired) hash.
-    pub async fn config_response(&self) -> ConfigDto {
-        let path = self.config_dir.join("active").join("nginz.conf");
-        let content = tokio::fs::read_to_string(path).await.unwrap_or_default();
-        let hash = if content.is_empty() {
-            None
-        } else {
-            Some(nginz_nginx::sha256_hex(&content))
-        };
-        ConfigDto { hash, content }
+    /// Count how many discovered routes currently resolve to `template_id`,
+    /// including routes with no explicit assignment (they use `default`).
+    fn template_usage(&self, template_id: &str) -> usize {
+        let assignments = self.assignments.all();
+        self.published
+            .load()
+            .routes
+            .iter()
+            .filter(|route| {
+                assignments
+                    .get(&route.id)
+                    .map(String::as_str)
+                    .unwrap_or(DEFAULT_ID)
+                    == template_id
+            })
+            .count()
+    }
+
+    pub fn templates_response(&self) -> Result<TemplatesResponse, TemplateError> {
+        let mut templates: Vec<TemplateSummaryDto> = self
+            .templates
+            .list()?
+            .into_iter()
+            .map(|record| {
+                let mut dto = TemplateDto::from(record);
+                dto.route_count = self.template_usage(&dto.id);
+                TemplateSummaryDto::from(&dto)
+            })
+            .collect();
+        templates.sort_by(|a, b| {
+            (a.id != DEFAULT_ID)
+                .cmp(&(b.id != DEFAULT_ID))
+                .then(a.name.cmp(&b.name))
+        });
+        Ok(TemplatesResponse {
+            default_template_id: DEFAULT_ID.to_string(),
+            templates,
+        })
+    }
+
+    pub fn template_dto(&self, id: &str) -> Result<TemplateDto, TemplateError> {
+        let mut dto = TemplateDto::from(self.templates.get(id)?);
+        dto.route_count = self.template_usage(&dto.id);
+        Ok(dto)
     }
 }
 

@@ -4,4 +4,4 @@ export type TargetSpec = {
 /**
  * `upstream` | `proxy_pass` | `static` | `return` | `redirect`
  */
-kind: string, upstream: string | null, proxy_pass: string | null, root: string | null, try_files: string | null, status: number | null, body_or_url: string | null, redirect_code: number | null, };
+kind: string, proxy_pass: string | null, root: string | null, status: number | null, body_or_url: string | null, redirect_code: number | null, };

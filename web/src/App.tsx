@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "./api/client";
+import { api, messageFrom, setAuthHandlers } from "./api/client";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ErrorNotice } from "./components/ErrorNotice";
 import { Icon, type IconName } from "./components/Icon";
 import { LiveBadge } from "./components/LiveBadge";
+import { DirtyGuardProvider, useDirtyGuardContext } from "./hooks/useDirtyGuard";
+import { useNow } from "./hooks/useNow";
 import { useTheme } from "./hooks/useTheme";
-import { formatNumber } from "./lib/format";
+import { formatNumber, timeAgo } from "./lib/format";
 import { AuthScreen } from "./pages/AuthScreen";
-import { ConfigPage } from "./pages/ConfigPage";
 import { Dashboard } from "./pages/Dashboard";
 import { LivePage } from "./pages/LivePage";
 import { RoutesPage } from "./pages/RoutesPage";
@@ -16,13 +19,12 @@ import { TelemetryProvider, useTelemetry } from "./viewmodels/TelemetryContext";
 import { useHealthViewModel } from "./viewmodels/useHealthViewModel";
 import { useSessionViewModel } from "./viewmodels/useSessionViewModel";
 
-type Page = "overview" | "live" | "routes" | "config" | "templates";
+type Page = "overview" | "live" | "routes" | "templates";
 
 const navigation: { id: Page; label: string; icon: IconName }[] = [
   { id: "overview", label: "Overview", icon: "overview" },
   { id: "live", label: "Live monitor", icon: "activity" },
   { id: "routes", label: "Routes", icon: "routes" },
-  { id: "config", label: "Configuration", icon: "settings" },
   { id: "templates", label: "Templates", icon: "layers" },
 ];
 
@@ -31,12 +33,17 @@ function pageFromHash(): Page {
   return navigation.some((item) => item.id === hash) ? (hash as Page) : "overview";
 }
 
-function messageFrom(error: unknown): string {
-  return error instanceof Error ? error.message : "Could not reach nginz.";
-}
-
 export function App() {
+  const queryClient = useQueryClient();
   const { session, isLoading, error, setup, login, logout } = useSessionViewModel();
+
+  useEffect(() => {
+    const refreshSession = () => {
+      void queryClient.refetchQueries({ queryKey: ["session"] });
+    };
+    setAuthHandlers({ onUnauthorized: refreshSession, onNeedsSetup: refreshSession });
+    return () => setAuthHandlers(null);
+  }, [queryClient]);
 
   if (isLoading) {
     return (
@@ -57,38 +64,70 @@ export function App() {
 
   return (
     <TelemetryProvider>
-      <Console onLogout={logout} />
+      <DirtyGuardProvider>
+        <Console onLogout={logout} />
+      </DirtyGuardProvider>
     </TelemetryProvider>
   );
 }
 
 function Console({ onLogout }: { onLogout: () => Promise<void> }) {
   const [page, setPage] = useState<Page>(pageFromHash);
+  const [pendingPage, setPendingPage] = useState<Page | null>(null);
   const [busy, setBusy] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [actionError, setActionError] = useState<unknown>(null);
   const { theme, toggle } = useTheme();
-  const { health } = useHealthViewModel();
-  const { live, series } = useTelemetry();
+  const { health, error: healthError } = useHealthViewModel();
+  const telemetry = useTelemetry();
+  const { guard } = useDirtyGuardContext();
   const queryClient = useQueryClient();
-  const rate = requestsPerSecond(series);
+  const now = useNow();
+  const rate = requestsPerSecond(telemetry.series);
+  const hasSamples = telemetry.series.length > 0;
   const current = navigation.find((item) => item.id === page)!;
 
   useEffect(() => {
-    const sync = () => setPage(pageFromHash());
+    const sync = () => {
+      const next = pageFromHash();
+      if (next !== page && guard?.active) {
+        window.location.hash = page;
+        setPendingPage(next);
+        return;
+      }
+      setPage(next);
+      window.scrollTo(0, 0);
+    };
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
-  }, []);
+  }, [page, guard?.active]);
 
-  const navigate = (next: Page) => {
+  const commitNavigation = (next: Page) => {
+    guard?.discard?.();
+    setPendingPage(null);
+    setActionError(null);
     window.location.hash = next;
     setPage(next);
+    window.scrollTo(0, 0);
+  };
+
+  const navigate = (next: Page) => {
+    if (next === page) return;
+    if (guard?.active) {
+      setPendingPage(next);
+      return;
+    }
+    commitNavigation(next);
   };
 
   const reconcile = async () => {
     setBusy(true);
+    setActionError(null);
     try {
       await api.reconcile();
       await queryClient.invalidateQueries();
+    } catch (error) {
+      setActionError(error);
     } finally {
       setBusy(false);
     }
@@ -96,8 +135,11 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
 
   const signOut = async () => {
     setLoggingOut(true);
+    setActionError(null);
     try {
       await onLogout();
+    } catch (error) {
+      setActionError(error);
     } finally {
       setLoggingOut(false);
     }
@@ -133,13 +175,17 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
         <div className="sidebar-foot">
           <div className="sidebar-live">
             <span className="sidebar-live-label">Live throughput</span>
-            <strong>{rate.toFixed(1)} <small>req/s</small></strong>
-            <div className="sidebar-live-bar"><span style={{ width: `${Math.min(100, rate * 5)}%` }} /></div>
+            <strong>{hasSamples ? rate.toFixed(1) : "—"} <small>req/s</small></strong>
+            <span className="sidebar-live-note">
+              {hasSamples
+                ? `from nginx stub_status · ${timeAgo(telemetry.lastEventAt ?? telemetry.latest?.ts_ms, now)}`
+                : "waiting for first sample"}
+            </span>
           </div>
           <div className="system-card">
-            <span className={`system-dot ${health ? "ok" : "warn"}`} />
+            <span className={`system-dot ${health && !healthError ? "ok" : "warn"}`} />
             <div>
-              <strong>{health ? "System operational" : "Connecting…"}</strong>
+              <strong>{healthError ? "Health check failed" : health ? "System operational" : "Connecting…"}</strong>
               <span className="mono">{health ? `v${health.version} · ${health.source}` : "waiting for health"}</span>
             </div>
           </div>
@@ -154,7 +200,10 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
             <strong>{current.label}</strong>
           </div>
           <div className="topbar-actions">
-            <LiveBadge live={live} detail={`${formatNumber(Math.round(rate))} req/s`} />
+            <LiveBadge
+              state={telemetry.state}
+              detail={hasSamples ? `${formatNumber(Math.round(rate))} req/s` : "no data"}
+            />
             <span className="topbar-divider" />
             <button
               className="icon-button"
@@ -181,13 +230,39 @@ function Console({ onLogout }: { onLogout: () => Promise<void> }) {
         </header>
 
         <main className="main-content">
+          {(actionError || healthError) && (
+            <div className="global-errors">
+              <ErrorNotice
+                error={actionError}
+                title="Action failed"
+                onDismiss={() => setActionError(null)}
+              />
+              <ErrorNotice
+                error={healthError}
+                title="Health check failed"
+                fallback="Could not reach the health endpoint."
+                onRetry={() => void queryClient.refetchQueries({ queryKey: ["health"] })}
+              />
+            </div>
+          )}
           {page === "overview" && <Dashboard />}
           {page === "live" && <LivePage />}
           {page === "routes" && <RoutesPage />}
-          {page === "config" && <ConfigPage />}
           {page === "templates" && <TemplatesPage />}
         </main>
       </div>
+
+      <ConfirmDialog
+        open={pendingPage !== null}
+        title="Discard unsaved changes?"
+        message="You have unsaved edits in the template editor. Leaving this page will discard them."
+        confirmLabel="Discard and leave"
+        destructive
+        onCancel={() => setPendingPage(null)}
+        onConfirm={() => {
+          if (pendingPage) commitNavigation(pendingPage);
+        }}
+      />
     </div>
   );
 }

@@ -1,27 +1,56 @@
 import type { ApplyStatusDto } from "../bindings/ApplyStatusDto";
-import type { ConfigDto } from "../bindings/ConfigDto";
+import type { AssignRouteTemplateDto } from "../bindings/AssignRouteTemplateDto";
 import type { CreateTemplateDto } from "../bindings/CreateTemplateDto";
 import type { CredentialsDto } from "../bindings/CredentialsDto";
 import type { HealthDto } from "../bindings/HealthDto";
 import type { RoutesResponse } from "../bindings/RoutesResponse";
+import type { RouteTemplateSpec } from "../bindings/RouteTemplateSpec";
 import type { SessionDto } from "../bindings/SessionDto";
 import type { StatsResponse } from "../bindings/StatsResponse";
 import type { TemplateDto } from "../bindings/TemplateDto";
 import type { TemplatePreviewDto } from "../bindings/TemplatePreviewDto";
-import type { TemplateSpec } from "../bindings/TemplateSpec";
 import type { TemplatesResponse } from "../bindings/TemplatesResponse";
 import type { UpdateTemplateDto } from "../bindings/UpdateTemplateDto";
 import type { ValidateTemplateDto } from "../bindings/ValidateTemplateDto";
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly needsSetup: boolean;
+
+  constructor(status: number, message: string, needsSetup = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.needsSetup = needsSetup;
+  }
+}
+
+type AuthHandlers = {
+  onUnauthorized: () => void;
+  onNeedsSetup: () => void;
+};
+
+let authHandlers: AuthHandlers | null = null;
+
+/** Let the app react to expired sessions and first-run setup from any request. */
+export function setAuthHandlers(handlers: AuthHandlers | null): void {
+  authHandlers = handlers;
+}
+
 async function fail(response: Response): Promise<never> {
   let message = `${response.status} ${response.statusText}`;
+  let needsSetup = false;
   try {
-    const body = (await response.json()) as { error?: string };
+    const body = (await response.json()) as { error?: string; needs_setup?: boolean };
     if (body.error) message = body.error;
+    needsSetup = body.needs_setup === true;
   } catch {
     // Non-JSON error; keep the status line.
   }
-  throw new Error(message);
+
+  if (response.status === 401) authHandlers?.onUnauthorized();
+  if (needsSetup) authHandlers?.onNeedsSetup();
+  throw new ApiError(response.status, message, needsSetup);
 }
 
 async function getJson<T>(path: string): Promise<T> {
@@ -70,9 +99,14 @@ export const api = {
     if (!response.ok) await fail(response);
   },
   routes: () => getJson<RoutesResponse>("/api/routes"),
+  assignRouteTemplate: (id: string, templateId: string | null) =>
+    sendJson<RoutesResponse>(
+      "PUT",
+      `/api/routes/${encodeURIComponent(id)}/template`,
+      { template_id: templateId } satisfies AssignRouteTemplateDto,
+    ),
   status: () => getJson<ApplyStatusDto>("/api/status"),
   stats: () => getJson<StatsResponse>("/api/stats"),
-  config: () => getJson<ConfigDto>("/api/config"),
   reconcile: async (): Promise<void> => postEmpty("/api/reconcile"),
 
   templates: () => getJson<TemplatesResponse>("/api/templates"),
@@ -89,8 +123,6 @@ export const api = {
     });
     if (!response.ok) await fail(response);
   },
-  activateTemplate: (id: string) =>
-    sendJson<TemplatesResponse>("POST", `/api/templates/${encodeURIComponent(id)}/activate`, {}),
   validateTemplate: async (body: string): Promise<void> => {
     const response = await fetch("/api/templates/validate", {
       method: "POST",
@@ -103,6 +135,10 @@ export const api = {
     });
     if (!response.ok) await fail(response);
   },
-  previewTemplate: (spec: TemplateSpec) =>
+  previewTemplate: (spec: RouteTemplateSpec) =>
     sendJson<TemplatePreviewDto>("POST", "/api/templates/preview", { spec }),
 };
+
+export function messageFrom(error: unknown, fallback = "Request failed."): string {
+  return error instanceof Error ? error.message : fallback;
+}

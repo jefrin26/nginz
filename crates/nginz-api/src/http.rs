@@ -12,7 +12,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::Stream;
 use serde_json::json;
@@ -24,12 +24,12 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::dto::{
-    ApplyStatusDto, ConfigDto, CreateTemplateDto, CredentialsDto, HealthDto, PreviewTemplateDto,
-    ReconcileResponse, RoutesResponse, SessionDto, StatsResponse, TemplateDto, TemplatePreviewDto,
-    TemplateSummaryDto, TemplatesResponse, UpdateTemplateDto, ValidateTemplateDto,
+    ApplyStatusDto, AssignRouteTemplateDto, CreateTemplateDto, CredentialsDto, HealthDto,
+    PreviewTemplateDto, ReconcileResponse, RoutesResponse, SessionDto, StatsResponse, TemplateDto,
+    TemplatePreviewDto, TemplatesResponse, UpdateTemplateDto, ValidateTemplateDto,
 };
 use crate::state::{AppState, AuthError, SESSION_COOKIE, SESSION_TTL_SECONDS};
-use nginz_nginx::templates::{TemplateError, TemplateStore};
+use nginz_nginx::templates::{TemplateError, DEFAULT_ID};
 
 pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
     let public = Router::new()
@@ -41,10 +41,10 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
 
     let protected = Router::new()
         .route("/api/routes", get(routes))
+        .route("/api/routes/{id}/template", put(route_template_assign))
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
         .route("/api/stats/stream", get(stats_stream))
-        .route("/api/config", get(config))
         .route("/api/reconcile", post(reconcile))
         .route("/api/templates", get(templates_list).post(templates_create))
         .route("/api/templates/builtin", get(template_builtin))
@@ -56,7 +56,6 @@ pub fn router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
                 .put(template_update)
                 .delete(template_delete),
         )
-        .route("/api/templates/{id}/activate", post(template_activate))
         .layer(middleware::from_fn_with_state(state.clone(), require_admin));
 
     let index = web_dir.join("index.html");
@@ -194,37 +193,60 @@ async fn stats(State(state): State<Arc<AppState>>) -> Json<StatsResponse> {
     Json(state.stats_response().await)
 }
 
-async fn config(State(state): State<Arc<AppState>>) -> Json<ConfigDto> {
-    Json(state.config_response().await)
-}
-
 async fn reconcile(State(state): State<Arc<AppState>>) -> Json<ReconcileResponse> {
     let queued = state.reconcile_tx.send(()).await.is_ok();
     Json(ReconcileResponse { queued })
 }
 
+async fn route_template_assign(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(input): Json<AssignRouteTemplateDto>,
+) -> Result<Json<RoutesResponse>, Response> {
+    if let Some(template_id) = &input.template_id {
+        state
+            .templates
+            .get(template_id)
+            .map_err(template_error)?;
+    }
+    state
+        .assignments
+        .set(&id, input.template_id.as_deref())
+        .await
+        .map_err(template_error)?;
+    let _ = state.reconcile_tx.send(()).await;
+    Ok(Json(state.routes_response()))
+}
+
 async fn templates_list(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TemplatesResponse>, Response> {
-    templates_response(&state.templates)
+    state
+        .templates_response()
         .map(Json)
         .map_err(template_error)
 }
 
 async fn template_builtin(State(state): State<Arc<AppState>>) -> Json<TemplateDto> {
-    Json(TemplateDto::from(state.templates.builtin()))
+    let mut dto = TemplateDto::from(state.templates.builtin());
+    dto.route_count = 0;
+    Json(dto)
 }
 
 async fn template_validate(Json(input): Json<ValidateTemplateDto>) -> Response {
-    match nginz_nginx::validate_template(&input.body) {
+    match nginz_nginx::validate_route_template(&input.body) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
     }
 }
 
 async fn template_preview(Json(input): Json<PreviewTemplateDto>) -> Response {
-    match nginz_nginx::spec::compile_spec(&input.spec) {
-        Ok(body) => Json(TemplatePreviewDto { body }).into_response(),
+    match nginz_nginx::spec::compile_route_spec(&input.spec) {
+        Ok((body, upstream_body)) => Json(TemplatePreviewDto {
+            body,
+            upstream_body,
+        })
+        .into_response(),
         Err(error) => json_error(StatusCode::BAD_REQUEST, &error.to_string()),
     }
 }
@@ -234,9 +256,7 @@ async fn template_get(
     Path(id): Path<String>,
 ) -> Result<Json<TemplateDto>, Response> {
     state
-        .templates
-        .get(&id)
-        .map(TemplateDto::from)
+        .template_dto(&id)
         .map(Json)
         .map_err(template_error)
 }
@@ -250,7 +270,8 @@ async fn templates_create(
         .create(&input.name, input.body.as_deref(), input.spec.as_ref())
         .await
         .map_err(template_error)?;
-    Ok((StatusCode::CREATED, Json(TemplateDto::from(record))))
+    let _ = state.reconcile_tx.send(()).await;
+    Ok((StatusCode::CREATED, Json(state.template_dto(&record.id).map_err(template_error)?)))
 }
 
 async fn template_update(
@@ -258,8 +279,7 @@ async fn template_update(
     Path(id): Path<String>,
     Json(input): Json<UpdateTemplateDto>,
 ) -> Result<Json<TemplateDto>, Response> {
-    let was_active = id == state.templates.active_id();
-    let record = state
+    state
         .templates
         .update(
             &id,
@@ -269,40 +289,41 @@ async fn template_update(
         )
         .await
         .map_err(template_error)?;
-    if was_active {
-        let _ = state.reconcile_tx.send(()).await;
-    }
-    Ok(Json(TemplateDto::from(record)))
+    let _ = state.reconcile_tx.send(()).await;
+    state.template_dto(&id).map(Json).map_err(template_error)
 }
 
 async fn template_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Response> {
+    if id == DEFAULT_ID {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "the default template cannot be deleted",
+        ));
+    }
+    let assigned: Vec<String> = state
+        .assignments
+        .all()
+        .iter()
+        .filter(|(_, template)| template.as_str() == id)
+        .map(|(route, _)| route.clone())
+        .collect();
+    if !assigned.is_empty() {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            &format!(
+                "template '{}' is assigned to {} route(s): {}",
+                id,
+                assigned.len(),
+                assigned.join(", ")
+            ),
+        ));
+    }
     state.templates.delete(&id).await.map_err(template_error)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn template_activate(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TemplatesResponse>, Response> {
-    state
-        .templates
-        .activate(&id)
-        .await
-        .map_err(template_error)?;
-    let body = templates_response(&state.templates).map_err(template_error)?;
     let _ = state.reconcile_tx.send(()).await;
-    Ok(Json(body))
-}
-
-fn templates_response(store: &TemplateStore) -> Result<TemplatesResponse, TemplateError> {
-    let templates: Vec<TemplateDto> = store.list()?.into_iter().map(TemplateDto::from).collect();
-    Ok(TemplatesResponse {
-        active: store.active_id(),
-        templates: templates.iter().map(TemplateSummaryDto::from).collect(),
-    })
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn template_error(error: TemplateError) -> Response {
@@ -439,6 +460,7 @@ mod tests {
     use tower::util::ServiceExt;
 
     use crate::CredentialStore;
+    use nginz_nginx::templates::TemplateStore;
 
     const PASSWORD: &str = "correct-horse-battery";
 
@@ -448,6 +470,8 @@ mod tests {
         );
         let templates = Arc::new(TemplateStore::new(dir));
         templates.init().await.unwrap();
+        let assignments = Arc::new(nginz_nginx::templates::RouteTemplateStore::new(dir));
+        assignments.init().await.unwrap();
         let state = Arc::new(AppState::new(
             dir.to_path_buf(),
             "test".to_string(),
@@ -456,7 +480,25 @@ mod tests {
             mpsc::channel(8).0,
             credentials,
             templates,
+            assignments,
         ));
+        state.publish(
+            &nginz_domain::Discovery {
+                routes: vec![nginz_domain::Route {
+                    id: "web".into(),
+                    container: "web".into(),
+                    host: "web.example.com".into(),
+                    port: 80,
+                    upstream_port: 8080,
+                    path: "/".into(),
+                    tls: false,
+                    cert: None,
+                    upstream: "web:8080".into(),
+                }],
+                issues: vec![],
+            },
+            Some("initial-hash".into()),
+        );
         router(state, dir.join("web"))
     }
 
@@ -625,7 +667,8 @@ mod tests {
             .unwrap();
         assert_eq!(list.status(), StatusCode::OK);
         let body = body_text(list).await;
-        assert!(body.contains("\"active\":\"default\""));
+        assert!(body.contains("\"default_template_id\":\"default\""));
+        assert!(body.contains("\"active\"") == false);
 
         let bad = app
             .clone()
@@ -639,33 +682,49 @@ mod tests {
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
+        let bad_block = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/templates",
+                Some(&cookie),
+                Some(json!({ "name": "Server", "body": "server { listen 80; }" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_block.status(), StatusCode::BAD_REQUEST);
+
         let created = app
             .clone()
             .oneshot(request(
                 Method::POST,
                 "/api/templates",
                 Some(&cookie),
-                Some(json!({ "name": "Custom", "body": "# {{ dispatch | length }} upstreams\n" })),
+                Some(json!({
+                    "name": "Custom",
+                    "body": "proxy_pass http://{{ upstream_name }};\nproxy_read_timeout 120s;\n"
+                })),
             ))
             .await
             .unwrap();
         assert_eq!(created.status(), StatusCode::CREATED);
         assert!(body_text(created).await.contains("\"id\":\"custom\""));
 
-        let activated = app
+        let assigned = app
             .clone()
             .oneshot(request(
-                Method::POST,
-                "/api/templates/custom/activate",
+                Method::PUT,
+                "/api/routes/web/template",
                 Some(&cookie),
-                None,
+                Some(json!({ "template_id": "custom" })),
             ))
             .await
             .unwrap();
-        assert_eq!(activated.status(), StatusCode::OK);
-        assert!(body_text(activated).await.contains("\"active\":\"custom\""));
+        assert_eq!(assigned.status(), StatusCode::OK);
+        let assigned_body = body_text(assigned).await;
+        assert!(assigned_body.contains("\"template_id\":\"custom\""), "assigned routes: {assigned_body}");
 
-        let delete_active = app
+        let delete_assigned = app
             .clone()
             .oneshot(request(
                 Method::DELETE,
@@ -675,7 +734,46 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(delete_active.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(delete_assigned.status(), StatusCode::CONFLICT);
+
+        let cleared = app
+            .clone()
+            .oneshot(request(
+                Method::PUT,
+                "/api/routes/web/template",
+                Some(&cookie),
+                Some(json!({ "template_id": null })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared_body = body_text(cleared).await;
+        assert!(cleared_body.contains("\"template_id\":\"default\""));
+        assert!(!cleared_body.contains("\"template_id\":\"custom\""));
+
+        let deleted = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                "/api/templates/custom",
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        let delete_default = app
+            .clone()
+            .oneshot(request(
+                Method::DELETE,
+                "/api/templates/default",
+                Some(&cookie),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(delete_default.status(), StatusCode::CONFLICT);
 
         std::fs::remove_dir_all(dir).ok();
     }

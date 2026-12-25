@@ -1,4 +1,4 @@
-import { useId, useState, type PointerEvent } from "react";
+import { useId, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { areaPath, chartPoints, chartMax, linePath } from "../lib/chart";
 import { formatNumber } from "../lib/format";
 
@@ -45,14 +45,40 @@ export function AreaChart({
     setHover(Math.round(ratio * (values.length - 1)));
   };
 
+  const handleKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      setHover((current) => {
+        const start = current ?? values.length - 1;
+        return Math.min(values.length - 1, Math.max(0, start + (event.key === "ArrowRight" ? 1 : -1)));
+      });
+    } else if (event.key === "Escape") {
+      setHover(null);
+    }
+  };
+
+  const latest = values[values.length - 1];
+  const summary = `${label}: latest ${formatNumber(latest)}${unit}, peak ${formatNumber(max)}${unit} across ${values.length} samples. Use arrow keys to inspect points.`;
+
   return (
-    <div className="chart" style={{ height }} onPointerMove={handleMove} onPointerLeave={() => setHover(null)}>
+    <div
+      className="chart"
+      style={{ height }}
+      tabIndex={0}
+      role="group"
+      aria-label={summary}
+      onPointerMove={handleMove}
+      onPointerLeave={() => setHover(null)}
+      onFocus={() => setHover(values.length - 1)}
+      onBlur={() => setHover(null)}
+      onKeyDown={handleKey}
+    >
       <svg
         className="chart-svg"
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
         role="img"
-        aria-label={label}
+        aria-hidden="true"
       >
         <defs>
           <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -87,8 +113,8 @@ export function AreaChart({
           </>
         )}
       </svg>
-      <span className="chart-axis chart-axis-top">{formatNumber(max)}</span>
-      <span className="chart-axis chart-axis-bottom">0</span>
+      <span className="chart-axis chart-axis-top" aria-hidden="true">{formatNumber(max)}</span>
+      <span className="chart-axis chart-axis-bottom" aria-hidden="true">0</span>
       {active !== null && (
         <div
           className="chart-tooltip"
@@ -100,7 +126,7 @@ export function AreaChart({
           )}
         </div>
       )}
-      <span className="sr-only">Peak {formatNumber(max)}{unit ? ` ${unit}` : ""}</span>
+      <span className="sr-only">{summary}</span>
     </div>
   );
 }

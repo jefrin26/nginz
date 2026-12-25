@@ -12,14 +12,13 @@ export function useTemplatesViewModel() {
 
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: ["templates"] });
-    await queryClient.invalidateQueries({ queryKey: ["config"] });
-    await queryClient.invalidateQueries({ queryKey: ["status"] });
     await queryClient.invalidateQueries({ queryKey: ["routes"] });
+    await queryClient.invalidateQueries({ queryKey: ["status"] });
   };
 
   const create = async (input: CreateTemplateDto) => {
     const created = await api.createTemplate(input);
-    await queryClient.invalidateQueries({ queryKey: ["templates"] });
+    await refresh();
     return created;
   };
 
@@ -34,12 +33,6 @@ export function useTemplatesViewModel() {
     await refresh();
   };
 
-  const activate = async (id: string) => {
-    const result = await api.activateTemplate(id);
-    await refresh();
-    return result;
-  };
-
   return {
     templates: query.data ?? null,
     isLoading: query.isLoading,
@@ -48,8 +41,8 @@ export function useTemplatesViewModel() {
     create,
     save,
     remove,
-    activate,
     validate: api.validateTemplate,
+    preview: api.previewTemplate,
     builtin: api.builtinTemplate,
   };
 }

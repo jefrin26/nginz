@@ -1,9 +1,10 @@
-import type { CSSProperties } from "react";
 import { ApplyBanner } from "../components/ApplyBanner";
 import { AreaChart } from "../components/AreaChart";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { Icon } from "../components/Icon";
 import { PageHeader } from "../components/PageHeader";
 import { StatCard } from "../components/StatCard";
+import { useNow } from "../hooks/useNow";
 import { formatBytes, formatNumber, timeAgo } from "../lib/format";
 import { useDashboardViewModel } from "../viewmodels/useDashboardViewModel";
 
@@ -16,6 +17,7 @@ function cpuTone(value: number | null): string {
 
 export function Dashboard() {
   const { stats, status, routes, rate, rateSeries, ratePoints } = useDashboardViewModel();
+  const now = useNow();
   const latest = stats.latest;
   const containers = latest?.containers ?? [];
   const nginx = latest?.nginx;
@@ -23,12 +25,35 @@ export function Dashboard() {
   const issueCount = routes.issues.length;
 
   const signals = [
-    { label: "Config applied", ok: status.status?.ok === true },
-    { label: "Live telemetry", ok: stats.live },
-    { label: "Fresh discovery", ok: !routes.stale && !routes.sourceError },
-    { label: "No route issues", ok: issueCount === 0 },
+    {
+      label: "Config applied",
+      ok: status.status?.ok === true && (!routes.renderHash || status.status?.hash === routes.renderHash),
+      detail:
+        status.status?.ok === true
+          ? `nginx confirmed ${status.status.hash?.slice(0, 8) ?? "the running config"}`
+          : status.status?.ok === false
+            ? "nginx rejected the last submitted configuration"
+            : "no verdict from the nginx agent yet",
+    },
+    {
+      label: "Live telemetry",
+      ok: stats.state === "live",
+      detail: `SSE stream is ${stats.state}${stats.lastEventAt ? `, last event ${timeAgo(stats.lastEventAt, now)}` : ""}`,
+    },
+    {
+      label: "Fresh discovery",
+      ok: !routes.stale && !routes.sourceError,
+      detail: routes.sourceError
+        ? routes.sourceError
+        : `last reconciled ${timeAgo(routes.lastReconcileMs, now)}`,
+    },
+    {
+      label: "No route issues",
+      ok: issueCount === 0,
+      detail: issueCount === 0 ? "no containers rejected during discovery" : `${issueCount} rejected container(s) on the Routes page`,
+    },
   ];
-  const score = Math.round((signals.filter((signal) => signal.ok).length / signals.length) * 100);
+  const failing = signals.filter((signal) => !signal.ok).length;
 
   return (
     <div className="stack">
@@ -38,9 +63,9 @@ export function Dashboard() {
         description="A live view of traffic, routes, and the services behind your edge."
         aside={
           <div className="header-meta">
-            <span>Last sample {timeAgo(latest?.ts_ms)}</span>
+            <span>Last sample {timeAgo(latest?.ts_ms, now)}</span>
             <span className="header-meta-divider" />
-            <span>Every 2 seconds</span>
+            <span>Polled every 5s / streamed every 2s</span>
           </div>
         }
       />
@@ -49,8 +74,13 @@ export function Dashboard() {
         status={status.status}
         stale={routes.stale}
         sourceError={routes.sourceError}
-        live={stats.live}
+        telemetryState={stats.state}
+        renderHash={routes.renderHash}
       />
+
+      <ErrorNotice error={routes.error} title="Routes unavailable" onRetry={() => void routes.refetch()} />
+      <ErrorNotice error={status.error} title="Apply status unavailable" />
+      <ErrorNotice error={stats.error} title="Telemetry unavailable" />
 
       <div className="metric-grid">
         <StatCard
@@ -107,7 +137,7 @@ export function Dashboard() {
           />
           <div className="chart-footer">
             <span><i className="legend-dot" /> Requests per second</span>
-            <span>{rateSeries.length} samples · updated {timeAgo(latest?.ts_ms)}</span>
+            <span>{rateSeries.length} samples · updated {timeAgo(latest?.ts_ms, now)}</span>
           </div>
         </section>
 
@@ -116,34 +146,26 @@ export function Dashboard() {
             <div>
               <span className="eyebrow">System health</span>
               <h2>Edge status</h2>
-              <p>Signals from every layer of the stack.</p>
+              <p>Live checks across the control plane and data plane.</p>
             </div>
             <span className="panel-icon"><Icon name="shield" size={18} /></span>
           </div>
-          <div className="health-hero">
-            <div
-              className="score-ring"
-              style={{ "--score": `${score}%` } as CSSProperties}
-              aria-label={`${score} percent of health signals healthy`}
-            >
-              <div className="score-ring-inner">
-                <strong>{score}</strong>
-                <span>%</span>
-              </div>
-            </div>
+          <div className={`health-summary ${failing ? "health-summary-warn" : "health-summary-ok"}`}>
+            <Icon name={failing ? "alert" : "check"} size={18} />
             <div>
-              <strong className="health-title">{score === 100 ? "All systems healthy" : "Needs attention"}</strong>
-              <p className="muted">
-                {signals.filter((signal) => signal.ok).length} of {signals.length} signals are healthy right now.
-              </p>
+              <strong className="health-title">{failing === 0 ? "All checks passing" : `${failing} of ${signals.length} checks need attention`}</strong>
+              <p className="muted">Each row below is one real check, not a weighted score.</p>
             </div>
           </div>
           <div className="signal-list">
             {signals.map((signal) => (
               <div className="signal" key={signal.label}>
                 <span className={`signal-dot ${signal.ok ? "ok" : "warn"}`} />
-                <span>{signal.label}</span>
-                <strong className={signal.ok ? "ok-text" : "warn-text"}>{signal.ok ? "OK" : "Check"}</strong>
+                <div className="signal-body">
+                  <strong>{signal.label}</strong>
+                  <span className="muted">{signal.detail}</span>
+                </div>
+                <span className={signal.ok ? "ok-text" : "warn-text"}>{signal.ok ? "OK" : "Check"}</span>
               </div>
             ))}
           </div>

@@ -1,401 +1,202 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "../api/client";
+import type { TemplateDto } from "../bindings/TemplateDto";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { Icon } from "../components/Icon";
 import { PageHeader } from "../components/PageHeader";
-import { TemplateWizard } from "./TemplateWizard";
-import { useStatusViewModel } from "../viewmodels/useStatusViewModel";
+import { useNow } from "../hooks/useNow";
+import { timeAgo } from "../lib/format";
 import { useTemplatesViewModel } from "../viewmodels/useTemplatesViewModel";
+import { TemplateEditor } from "./TemplateEditor";
 
-type Feedback = { kind: "ok" | "error"; message: string } | null;
+type EditorState = { id: string | null; detail: TemplateDto | null } | null;
+type DeleteTarget = { id: string; name: string; routeCount: number } | null;
 
 export function TemplatesPage() {
-  const {
-    templates,
-    isLoading,
-    refetch,
-    create,
-    save,
-    remove,
-    activate,
-    validate,
-    builtin,
-  } = useTemplatesViewModel();
-  const { status } = useStatusViewModel();
-
-  const [selectedId, setSelectedId] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [name, setName] = useState("");
-  const [body, setBody] = useState("");
-  const [original, setOriginal] = useState({ name: "", body: "" });
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback>(null);
-  const [showHelp, setShowHelp] = useState(false);
-  const [guiBuilder, setGuiBuilder] = useState(false);
+  const { templates, isLoading, error, refetch, create, save, remove } = useTemplatesViewModel();
+  const now = useNow();
+  const [editor, setEditor] = useState<EditorState>(null);
+  const [editorError, setEditorError] = useState<unknown>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<unknown>(null);
 
   const list = templates?.templates ?? [];
-  const active = templates?.active ?? "default";
-  const selected = list.find((item) => item.id === selectedId) ?? null;
-  const dirty = name !== original.name || body !== original.body;
-  const canDelete = !creating && selectedId !== active && list.length > 1;
+  const defaultId = templates?.default_template_id ?? "default";
 
-  const loadTemplate = async (id: string) => {
-    setBusy(true);
-    setFeedback(null);
+  const openCreate = () => {
+    setEditorError(null);
+    setEditor({ id: null, detail: null });
+  };
+
+  const openEdit = async (id: string) => {
+    setEditorError(null);
+    setEditor({ id, detail: null });
     try {
-      const template = await api.template(id);
-      setSelectedId(template.id);
-      setName(template.name);
-      setBody(template.body);
-      setOriginal({ name: template.name, body: template.body });
+      const detail = await api.template(id);
+      setEditor({ id, detail });
     } catch (error) {
-      setFeedback({ kind: "error", message: messageFrom(error) });
-    } finally {
-      setBusy(false);
+      setEditorError(error);
+      setEditor(null);
     }
   };
 
-  // Load the active (or first) template once the saved list arrives, and after
-  // deleting the currently selected template.
-  useEffect(() => {
-    if (creating || selectedId || list.length === 0) return;
-    const initial = list.find((item) => item.id === active) ?? list[0];
-    void loadTemplate(initial.id);
-  }, [active, creating, list.length, selectedId]);
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await remove(deleteTarget.id);
+      setDeleteTarget(null);
+    } catch (error) {
+      setDeleteError(error);
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
+    }
+  };
 
-  if (guiBuilder) {
+  const backToList = () => {
+    setEditor(null);
+    setEditorError(null);
+  };
+
+  if (editor) {
     return (
-      <TemplateWizard
+      <TemplateEditor
+        key={editor.id ?? "new"}
+        initial={editor.detail}
         create={create}
-        onCreated={(id) => {
-          setGuiBuilder(false);
-          setCreating(false);
-          setSelectedId(id);
-          void refetch();
-        }}
-        onCancel={() => setGuiBuilder(false)}
+        save={save}
+        onSaved={backToList}
+        onCancel={backToList}
       />
     );
   }
 
-  const run = async (action: () => Promise<void>, success?: string) => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      await action();
-      if (success) setFeedback({ kind: "ok", message: success });
-    } catch (error) {
-      setFeedback({ kind: "error", message: messageFrom(error) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const startNew = () => {
-    setCreating(true);
-    setName("");
-    setBody("");
-    setOriginal({ name: "", body: "" });
-    setFeedback(null);
-  };
-
-  const selectTemplate = (id: string) => {
-    setCreating(false);
-    void loadTemplate(id);
-  };
-
-  const useBuiltinDefault = async () => {
-    try {
-      const builtIn = await builtin();
-      setBody(builtIn.body);
-      if (creating && !name.trim()) setName("Custom");
-      setFeedback({
-        kind: "ok",
-        message: "Loaded the built-in default into the editor. Save or create to keep it.",
-      });
-    } catch (error) {
-      setFeedback({ kind: "error", message: messageFrom(error) });
-    }
-  };
-
-  const duplicate = () =>
-    run(async () => {
-      const created = await create({ name: `${name.trim() || "Template"} copy`, body });
-      setCreating(false);
-      setSelectedId(created.id);
-      setName(created.name);
-      setBody(created.body);
-      setOriginal({ name: created.name, body: created.body });
-    }, "Template created.");
-
-  const submitCreate = () =>
-    run(async () => {
-      const created = await create({ name, body });
-      setCreating(false);
-      setSelectedId(created.id);
-      setName(created.name);
-      setBody(created.body);
-      setOriginal({ name: created.name, body: created.body });
-      setFeedback({ kind: "ok", message: `Created '${created.name}'. Activate it to apply.` });
-    });
-
-  const submitSave = () =>
-    run(async () => {
-      if (!selected) return;
-      const updated = await save(selected.id, { name, body });
-      setName(updated.name);
-      setBody(updated.body);
-      setOriginal({ name: updated.name, body: updated.body });
-      setFeedback({
-        kind: "ok",
-        message:
-          selected.id === active
-            ? "Saved and reconciled the active template."
-            : `Saved '${updated.name}'.`,
-      });
-    });
-
-  const submitActivate = () =>
-    run(async () => {
-      if (!selected) return;
-      if (dirty) {
-        const updated = await save(selected.id, { name, body });
-        setName(updated.name);
-        setBody(updated.body);
-        setOriginal({ name: updated.name, body: updated.body });
-      }
-      await activate(selected.id);
-      setFeedback({
-        kind: "ok",
-        message: `Activated '${name}'. nginx -t will validate the rendered config before reload.`,
-      });
-    });
-
-  const submitDelete = () =>
-    run(async () => {
-      if (!selected) return;
-      await remove(selected.id);
-      setSelectedId("");
-      setFeedback({ kind: "ok", message: "Template deleted." });
-    });
-
-  const submitValidate = () =>
-    run(async () => {
-      await validate(body);
-      setFeedback({ kind: "ok", message: "Template compiles and renders against the current context." });
-    });
-
   return (
     <div className="stack">
       <PageHeader
-        eyebrow="Configuration templates"
+        eyebrow="Configuration"
         title="Templates"
-        description="Create and select the Minijinja template that renders the nginx configuration."
+        description="Per-route nginx configuration fragments. Assign any template to a route from the Routes page."
         aside={
-          <div className="header-actions">
-            <span className="hash-pill mono">active: {active}</span>
-            <button className="button button-subtle" onClick={() => void refetch()}>
-              <Icon name="refresh" size={15} />
-              Refresh
-            </button>
-          </div>
+          <button className="button" onClick={openCreate}>
+            <Icon name="plus" size={15} /> Create new
+          </button>
         }
       />
+
+      <ErrorNotice error={error} title="Templates unavailable" onRetry={() => void refetch()} />
+      <ErrorNotice error={editorError} title="Could not load template" onDismiss={() => setEditorError(null)} />
+      <ErrorNotice error={deleteError} title="Could not delete template" onDismiss={() => setDeleteError(null)} />
 
       <section className="panel">
         <div className="panel-head">
           <div>
             <span className="eyebrow">Saved templates</span>
-            <h2>Select a template</h2>
-            <p>Choose a saved template to edit or activate it.</p>
+            <h2>All templates</h2>
+            <p>Click the edit icon to change a template. Unassigned routes use the default.</p>
           </div>
-          <span className="panel-tag mono">{list.length} saved</span>
+          <span className="panel-tag"><Icon name="layers" size={15} /> {list.length} saved</span>
         </div>
 
-        <div className="template-picker">
-          <label className="sr-only" htmlFor="template-select">
-            Saved templates
-          </label>
-          <select
-            id="template-select"
-            className="form-select"
-            value={creating ? "" : selectedId}
-            onChange={(event) => selectTemplate(event.target.value)}
-            disabled={isLoading || busy}
-          >
-            {creating && <option value="">New template…</option>}
-            {list.map((template) => (
-              <option key={template.id} value={template.id}>
-                {template.name}
-                {template.id === active ? " · active" : ""}
-              </option>
-            ))}
-          </select>
-          <button className="button button-subtle" onClick={startNew} disabled={busy}>
-            <Icon name="layers" size={15} />
-            New template
-          </button>
-          <button className="button" onClick={() => setGuiBuilder(true)} disabled={busy}>
-            GUI builder
-          </button>
-          <button
-            className="button button-subtle"
-            onClick={() => void useBuiltinDefault()}
-            disabled={busy}
-          >
-            Use built-in default
-          </button>
-          <button
-            className="button button-subtle"
-            onClick={() => void submitActivate()}
-            disabled={busy || creating || !selected}
-          >
-            <Icon name="check" size={15} />
-            Activate
-          </button>
-          <button
-            className="button button-danger"
-            onClick={() => void submitDelete()}
-            disabled={busy || !canDelete}
-            title={
-              selectedId === active
-                ? "Activate another template before deleting this one"
-                : undefined
-            }
-          >
-            Delete
-          </button>
-        </div>
-
-        {status?.ok === false && (
-          <div className="banner banner-error">
-            <strong>Last nginx apply failed</strong>
-            <span className="mono">{status.error ?? "nginx rejected the rendered configuration"}</span>
+        {isLoading ? (
+          <div className="empty-state"><span className="muted">Loading templates…</span></div>
+        ) : list.length === 0 ? (
+          <div className="empty-state">
+            <span className="empty-icon"><Icon name="layers" size={26} /></span>
+            <strong>No templates saved</strong>
+            <span className="muted">Create your first template to assign it to a route.</span>
           </div>
-        )}
-        {feedback && (
-          <div className={feedback.kind === "ok" ? "banner banner-ok" : "banner banner-error"}>
-            {feedback.message}
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Editor</th>
+                  <th>Routes</th>
+                  <th>Lines</th>
+                  <th>Updated</th>
+                  <th className="table-actions-head">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {list.map((template) => {
+                  const isDefault = template.id === defaultId;
+                  const inUse = template.route_count > 0;
+                  return (
+                    <tr key={template.id}>
+                      <td>
+                        <div className="template-name-cell">
+                          <strong>{template.name}</strong>
+                          <span className="mono muted">{template.id}</span>
+                          {isDefault && <span className="badge badge-neutral">default</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">
+                          <Icon name={template.source === "gui" ? "sliders" : "code"} size={12} />
+                          {template.source === "gui" ? "GUI maker" : "Raw nginx"}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={inUse ? "ok-text" : "muted"}>{template.route_count}</span>
+                      </td>
+                      <td className="mono muted">{template.lines}</td>
+                      <td className="muted">{timeAgo(template.updated_ms, now)}</td>
+                      <td>
+                        <div className="row-actions">
+                          <button
+                            className="icon-button"
+                            onClick={() => void openEdit(template.id)}
+                            aria-label={`Edit ${template.name}`}
+                            title={`Edit ${template.name}`}
+                          >
+                            <Icon name="edit" size={16} />
+                          </button>
+                          <button
+                            className="icon-button icon-button-danger"
+                            disabled={isDefault || inUse}
+                            onClick={() => setDeleteTarget({
+                              id: template.id,
+                              name: template.name,
+                              routeCount: template.route_count,
+                            })}
+                            aria-label={`Delete ${template.name}`}
+                            title={
+                              isDefault
+                                ? "The default template cannot be deleted"
+                                : inUse
+                                  ? `Assigned to ${template.route_count} route(s); reassign them first`
+                                  : `Delete ${template.name}`
+                            }
+                          >
+                            <Icon name="trash" size={16} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </section>
 
-      <section className="panel">
-        <div className="panel-head">
-          <div>
-            <span className="eyebrow">{creating ? "Create" : "Editor"}</span>
-            <h2>{creating ? "New template" : name || selected?.name || "Template"}</h2>
-            <p>
-              Full nginx config fragment. Rendered with the current routes and console context,
-              then checked by Minijinja and nginx -t before going live.
-            </p>
-            {!creating && selected?.source === "gui" && (
-              <p className="banner banner-ok">GUI-owned config. Editing this script will switch it to script mode.</p>
-            )}
-          </div>
-          <button
-            className="button button-subtle"
-            onClick={() => setShowHelp((value) => !value)}
-            aria-expanded={showHelp}
-          >
-            {showHelp ? "Hide variables" : "Available variables"}
-          </button>
-        </div>
-
-        {showHelp && (
-          <div className="template-help">
-            <p>
-              <code>dispatch</code> — sorted <code>&#123;pattern, suffix, upstream_name, upstream&#125;</code> entries
-              used by the default map directive.
-            </p>
-            <p>
-              <code>hosts</code> — virtual hosts with <code>host, port, tls, cert, locations[]</code>
-              (each location has <code>path, upstream, container</code>).
-            </p>
-            <p>
-              <code>routes</code> — validated label routes with <code>id, container, host, port,
-              upstream_port, path, tls, cert, upstream</code>.
-            </p>
-            <p>
-              <code>console</code> — admin console vhost (or null) with <code>names, port, tls,
-              cert, upstream, merged[]</code>.
-            </p>
-            <p>
-              Helpers <code>regex_escape(value)</code> and <code>host_pattern(host)</code> are
-              available. Undefined variables abort rendering.
-            </p>
-          </div>
-        )}
-
-        <div className="form-field">
-          <label htmlFor="template-name">Template name</label>
-          <input
-            id="template-name"
-            className="form-input"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder="e.g. Custom dispatch"
-            disabled={busy}
-            maxLength={64}
-          />
-        </div>
-
-        <div className="form-field">
-          <label htmlFor="template-body">Template body (Minijinja)</label>
-          <textarea
-            id="template-body"
-            className="template-editor mono"
-            value={body}
-            onChange={(event) => setBody(event.target.value)}
-            spellCheck={false}
-            rows={22}
-            disabled={busy}
-          />
-        </div>
-
-        <div className="template-actions">
-          {creating ? (
-            <button
-              className="button"
-              onClick={() => void submitCreate()}
-              disabled={busy || !name.trim() || !body.trim()}
-            >
-              <Icon name="check" size={15} />
-              Create template
-            </button>
-          ) : (
-            <>
-              <button
-                className="button"
-                onClick={() => void submitSave()}
-                disabled={busy || !selected || !dirty}
-              >
-                <Icon name="check" size={15} />
-                Save changes
-              </button>
-              <button
-                className="button button-subtle"
-                onClick={() => void duplicate()}
-                disabled={busy || !selected}
-              >
-                <Icon name="layers" size={15} />
-                Duplicate
-              </button>
-            </>
-          )}
-          <button
-            className="button button-subtle"
-            onClick={() => void submitValidate()}
-            disabled={busy || !body.trim()}
-          >
-            Validate
-          </button>
-          {dirty && <span className="muted">Unsaved changes</span>}
-        </div>
-      </section>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Delete template?"
+        message={`“${deleteTarget?.name ?? ""}” will be permanently removed. Routes using it will fall back to the default template.`}
+        confirmLabel="Delete template"
+        destructive
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void confirmDelete()}
+      />
+      {deleting && <span className="sr-only" role="status">Deleting template…</span>}
     </div>
   );
-}
-
-function messageFrom(error: unknown): string {
-  return error instanceof Error ? error.message : "Template request failed.";
 }

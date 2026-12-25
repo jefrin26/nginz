@@ -10,10 +10,11 @@ use anyhow::{bail, Context, Result};
 use nginz_api::dto::ApplyStatusDto;
 use nginz_api::{router, AppState, CredentialStore};
 use nginz_domain::{build_discovery_with, console_hosts, Addresses};
-use nginz_nginx::templates::TemplateStore;
-use nginz_nginx::{render_template, sha256_hex, Applier, ConsoleVhost};
+use nginz_nginx::templates::{RouteTemplateStore, TemplateStore};
+use nginz_nginx::{render_routes, sha256_hex, Applier, ConsoleVhost};
 use nginz_podman::{ContainerSource, PodmanSource, StaticSource};
 use nginz_stats::{now_ms, Sample, StatsStore, StubStatusPoller};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -181,6 +182,11 @@ async fn main() -> Result<()> {
         .init()
         .await
         .context("initialize template store")?;
+    let assignments = Arc::new(RouteTemplateStore::new(&config.config_dir));
+    assignments
+        .init()
+        .await
+        .context("initialize route template assignments")?;
 
     let stats = Arc::new(StatsStore::new(config.stats_capacity));
     let (reconcile_tx, reconcile_rx) = mpsc::channel(8);
@@ -203,6 +209,7 @@ async fn main() -> Result<()> {
         reconcile_tx,
         credentials,
         templates,
+        assignments,
     ));
 
     // Reconcile once before serving so the UI has data immediately.
@@ -291,19 +298,29 @@ async fn reconcile_once(
         })
     };
 
-    let (active_template, template_body) = match state.templates.active() {
-        Ok(active) => (active.id, active.body),
+    let templates: HashMap<String, (String, Option<String>)> = match state.templates.list() {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| (record.id, (record.body, record.upstream_body)))
+            .collect(),
         Err(error) => {
-            warn!(%error, "load active template failed");
-            state.publish_source_error(format!("load active template: {error}"));
+            warn!(%error, "load templates failed");
+            state.publish_source_error(format!("load templates: {error}"));
             return;
         }
     };
-    let rendered = match render_template(&template_body, &discovery.routes, console.as_ref()) {
+    let lookup = |id: &str| {
+        templates
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("template '{id}' not found"))
+    };
+    let assignments = state.assignments.all();
+    let rendered = match render_routes(&discovery.routes, &assignments, &lookup, console.as_ref()) {
         Ok(rendered) => rendered,
         Err(error) => {
-            warn!(%error, template = %active_template, "config render failed");
-            state.publish_source_error(format!("template '{active_template}': {error}"));
+            warn!(%error, "config render failed");
+            state.publish_source_error(error.to_string());
             return;
         }
     };

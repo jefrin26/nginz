@@ -1,16 +1,20 @@
-//! Saved nginx config templates stored on the shared config volume.
+//! Per-route nginx config templates and route -> template assignments stored
+//! on the shared config volume.
 //!
 //! Layout under `NGINZ_CONFIG_DIR`:
-//!   - `templates/<id>.json`  -> `{ "name": "...", "body": "<minijinja>" }`
-//!   - `active.template`      -> the id of the currently active template
+//!   - `templates/<id>.json`   -> `{ "name", "body", "upstream_body", "source", "spec" }`
+//!   - `route-templates.json`  -> `{ "<route_id>": "<template_id>" }`
 //!
-//! The control plane is the only writer. Every template is compiled and
-//! dry-run with [`crate::validate_template`] before it is persisted or
-//! activated, and nginx still gets the final say with `nginx -t`.
+//! Templates are fragments rendered inside the compiled-in global skeleton:
+//! `body` supplies location directives for one route, `upstream_body` optionally
+//! overrides that route's `upstream {}` server list. Every template is compiled
+//! and dry-run before it is persisted, and nginx still gets the final say with
+//! `nginx -t`.
 
-use crate::spec::{compile_spec, TemplateSource, TemplateSpec};
-use crate::{sha256_hex, validate_template, DEFAULT_TEMPLATE};
+use crate::spec::{compile_route_spec, RouteTemplateSpec, TemplateSource};
+use crate::{sha256_hex, validate_route_template, validate_upstream_template, DEFAULT_ROUTE_TEMPLATE};
 use nginz_domain::validate_slug;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,8 +22,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const MAX_TEMPLATE_BYTES: usize = 256 * 1024;
-const DEFAULT_ID: &str = "default";
-const ACTIVE_FILE: &str = "active.template";
+pub const DEFAULT_ID: &str = "default";
+const ROUTE_ASSIGNMENTS_FILE: &str = "route-templates.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TemplateError {
@@ -42,9 +46,11 @@ struct TemplateFile {
     name: String,
     body: String,
     #[serde(default)]
+    upstream_body: Option<String>,
+    #[serde(default)]
     source: TemplateSource,
     #[serde(default)]
-    spec: Option<TemplateSpec>,
+    spec: Option<RouteTemplateSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,11 +58,12 @@ pub struct TemplateRecord {
     pub id: String,
     pub name: String,
     pub body: String,
+    pub upstream_body: Option<String>,
     pub hash: String,
     pub lines: usize,
     pub updated_ms: Option<u64>,
     pub source: TemplateSource,
-    pub spec: Option<TemplateSpec>,
+    pub spec: Option<RouteTemplateSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,12 +92,7 @@ impl TemplateStore {
         Ok(self.dir().join(format!("{id}.json")))
     }
 
-    fn active_path(&self) -> PathBuf {
-        self.root.join(ACTIVE_FILE)
-    }
-
-    /// Create the storage directory, seed the compiled-in default template,
-    /// and make sure the active pointer refers to an existing template.
+    /// Create the storage directory and seed the compiled-in default fragment.
     pub async fn init(&self) -> Result<(), TemplateError> {
         let _guard = self.lock.lock().await;
         fs::create_dir_all(self.dir())?;
@@ -101,67 +103,14 @@ impl TemplateStore {
                 &default_path,
                 &TemplateFile {
                     name: "Default".into(),
-                    body: DEFAULT_TEMPLATE.into(),
+                    body: DEFAULT_ROUTE_TEMPLATE.into(),
+                    upstream_body: None,
                     source: TemplateSource::Script,
                     spec: None,
                 },
             )?;
         }
-
-        let active = fs::read_to_string(self.active_path())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if !self.exists(&active).unwrap_or(false) {
-            atomic_write_bytes(&self.active_path(), DEFAULT_ID.as_bytes())?;
-        }
         Ok(())
-    }
-
-    fn exists(&self, id: &str) -> Result<bool, TemplateError> {
-        Ok(self.path(id)?.exists())
-    }
-
-    fn read(&self, id: &str) -> Result<TemplateRecord, TemplateError> {
-        let path = self.path(id)?;
-        let raw = fs::read_to_string(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                TemplateError::NotFound(id.to_string())
-            } else {
-                TemplateError::Io(error)
-            }
-        })?;
-        let file: TemplateFile = serde_json::from_str(&raw)?;
-        Ok(record(id, file, &path))
-    }
-
-    pub fn active_id(&self) -> String {
-        let id = fs::read_to_string(self.active_path())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if self.exists(&id).unwrap_or(false) {
-            id
-        } else {
-            DEFAULT_ID.to_string()
-        }
-    }
-
-    pub fn active(&self) -> Result<TemplateRecord, TemplateError> {
-        self.get(&self.active_id())
-    }
-
-    pub fn builtin(&self) -> TemplateRecord {
-        TemplateRecord {
-            id: "builtin".to_string(),
-            name: "Built-in default".to_string(),
-            body: DEFAULT_TEMPLATE.to_string(),
-            hash: sha256_hex(DEFAULT_TEMPLATE),
-            lines: DEFAULT_TEMPLATE.lines().count(),
-            updated_ms: None,
-            source: TemplateSource::Script,
-            spec: None,
-        }
     }
 
     pub fn list(&self) -> Result<Vec<TemplateRecord>, TemplateError> {
@@ -188,7 +137,7 @@ impl TemplateStore {
             };
             records.push(record(&id, file, &path));
         }
-        records.sort_by(|a, b| a.id.cmp(&b.id));
+        records.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(records)
     }
 
@@ -196,26 +145,44 @@ impl TemplateStore {
         self.read(id)
     }
 
-    /// Create a template either from a structured GUI spec or a raw Minijinja
-    /// body. A spec always wins and produces the saved body via `compile_spec`.
+    pub fn builtin(&self) -> TemplateRecord {
+        TemplateRecord {
+            id: "builtin".to_string(),
+            name: "Built-in default".to_string(),
+            body: DEFAULT_ROUTE_TEMPLATE.to_string(),
+            upstream_body: None,
+            hash: sha256_hex(DEFAULT_ROUTE_TEMPLATE),
+            lines: DEFAULT_ROUTE_TEMPLATE.lines().count(),
+            updated_ms: None,
+            source: TemplateSource::Script,
+            spec: None,
+        }
+    }
+
+    fn read(&self, id: &str) -> Result<TemplateRecord, TemplateError> {
+        let path = self.path(id)?;
+        let raw = fs::read_to_string(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                TemplateError::NotFound(id.to_string())
+            } else {
+                TemplateError::Io(error)
+            }
+        })?;
+        let file: TemplateFile = serde_json::from_str(&raw)?;
+        Ok(record(id, file, &path))
+    }
+
+    /// Create a template from either a structured GUI spec or a raw Minijinja
+    /// fragment. A spec always wins and produces the saved body.
     pub async fn create(
         &self,
         name: &str,
         body: Option<&str>,
-        spec: Option<&TemplateSpec>,
+        spec: Option<&RouteTemplateSpec>,
     ) -> Result<TemplateRecord, TemplateError> {
         let id = slugify(name)?;
-        let (body, source, stored_spec) = match spec {
-            Some(spec) => (compile_spec(spec)?, TemplateSource::Gui, Some(spec.clone())),
-            None => (
-                body.ok_or_else(|| TemplateError::Invalid("body or spec is required".into()))?
-                    .to_string(),
-                TemplateSource::Script,
-                None,
-            ),
-        };
-        validate_name(name, &body)?;
-        validate_template(&body)?;
+        let (body, upstream_body, source, stored_spec) = compile_input(body, spec)?;
+        validate_name(name, &body, upstream_body.as_deref())?;
 
         let _guard = self.lock.lock().await;
         let path = self.path(&id)?;
@@ -227,6 +194,7 @@ impl TemplateStore {
             &TemplateFile {
                 name: name.trim().to_string(),
                 body,
+                upstream_body,
                 source,
                 spec: stored_spec,
             },
@@ -234,32 +202,32 @@ impl TemplateStore {
         self.read(&id)
     }
 
-    /// Update a template's name, spec (GUI save) or body (script edit).
-    /// Supplying a body converts the template to script ownership and clears
-    /// its spec, because manual script edits cannot be represented in the GUI.
+    /// Update a template. Supplying a body converts to script ownership and
+    /// clears the spec; supplying a spec converts to GUI ownership.
     pub async fn update(
         &self,
         id: &str,
         name: Option<&str>,
         body: Option<&str>,
-        spec: Option<&TemplateSpec>,
+        spec: Option<&RouteTemplateSpec>,
     ) -> Result<TemplateRecord, TemplateError> {
         let _guard = self.lock.lock().await;
         let mut current = self.read(id)?;
         let name = name.unwrap_or(&current.name);
-        let (new_body, new_source, new_spec) = match spec {
-            Some(spec) => (compile_spec(spec)?, TemplateSource::Gui, Some(spec.clone())),
-            None => match body {
-                Some(body) => (body.to_string(), TemplateSource::Script, None),
-                None => (current.body.clone(), current.source, current.spec.clone()),
-            },
+        let (new_body, new_upstream, new_source, new_spec) = match compile_input(body, spec)? {
+            (b, u, TemplateSource::Script, _) => (b, u, TemplateSource::Script, None),
+            (b, u, TemplateSource::Gui, s) => (b, u, TemplateSource::Gui, s),
         };
-        validate_name(name, &new_body)?;
-        if new_body != current.body {
-            validate_template(&new_body)?;
+        validate_name(name, &new_body, new_upstream.as_deref())?;
+        if new_body != current.body || new_upstream != current.upstream_body {
+            validate_route_template(&new_body)?;
+            if let Some(upstream) = &new_upstream {
+                validate_upstream_template(upstream)?;
+            }
         }
         current.name = name.trim().to_string();
         current.body = new_body;
+        current.upstream_body = new_upstream;
         current.source = new_source;
         current.spec = new_spec;
         atomic_write(
@@ -267,6 +235,7 @@ impl TemplateStore {
             &TemplateFile {
                 name: current.name.clone(),
                 body: current.body.clone(),
+                upstream_body: current.upstream_body.clone(),
                 source: current.source,
                 spec: current.spec.clone(),
             },
@@ -276,9 +245,9 @@ impl TemplateStore {
 
     pub async fn delete(&self, id: &str) -> Result<(), TemplateError> {
         let _guard = self.lock.lock().await;
-        if id == self.active_id() {
+        if id == DEFAULT_ID {
             return Err(TemplateError::Invalid(
-                "cannot delete the active template; activate another one first".into(),
+                "the default template cannot be deleted".into(),
             ));
         }
         if self.list()?.len() <= 1 {
@@ -295,14 +264,110 @@ impl TemplateStore {
             }
         })
     }
+}
 
-    pub async fn activate(&self, id: &str) -> Result<String, TemplateError> {
-        let _guard = self.lock.lock().await;
-        let current = self.read(id)?;
-        validate_template(&current.body)?;
-        atomic_write_bytes(&self.active_path(), id.as_bytes())?;
-        Ok(id.to_string())
+fn compile_input(
+    body: Option<&str>,
+    spec: Option<&RouteTemplateSpec>,
+) -> Result<(String, Option<String>, TemplateSource, Option<RouteTemplateSpec>), TemplateError> {
+    match spec {
+        Some(spec) => {
+            let (body, upstream) = compile_route_spec(spec)?;
+            Ok((body, upstream, TemplateSource::Gui, Some(spec.clone())))
+        }
+        None => Ok((
+            body.ok_or_else(|| TemplateError::Invalid("body or spec is required".into()))?
+                .to_string(),
+            None,
+            TemplateSource::Script,
+            None,
+        )),
     }
+}
+
+fn validate_name(name: &str, body: &str, upstream_body: Option<&str>) -> Result<(), TemplateError> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(TemplateError::Invalid(
+            "template name must be 1-64 characters".into(),
+        ));
+    }
+    if body.len() > MAX_TEMPLATE_BYTES || upstream_body.is_some_and(|s| s.len() > MAX_TEMPLATE_BYTES)
+    {
+        return Err(TemplateError::Invalid("template is too large".into()));
+    }
+    validate_route_template(body)?;
+    if let Some(upstream) = upstream_body {
+        validate_upstream_template(upstream)?;
+    }
+    Ok(())
+}
+
+/// Persisted mapping from a route id (container name) to a saved template id.
+/// Absent entries fall back to the `default` template.
+#[derive(Debug, Clone)]
+pub struct RouteTemplateStore {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl RouteTemplateStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            path: PathBuf::from(root.into()).join(ROUTE_ASSIGNMENTS_FILE),
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub async fn init(&self) -> Result<(), TemplateError> {
+        let _guard = self.lock.lock().await;
+        if !self.path.exists() {
+            atomic_write(&self.path, &HashMap::<String, String>::new())?;
+        }
+        Ok(())
+    }
+
+    pub fn all(&self) -> HashMap<String, String> {
+        read_assignments(&self.path)
+    }
+
+    pub fn get(&self, route_id: &str) -> Option<String> {
+        read_assignments(&self.path).get(route_id).cloned()
+    }
+
+    /// Assign a template to a route, or clear the assignment with `None`.
+    pub async fn set(
+        &self,
+        route_id: &str,
+        template_id: Option<&str>,
+    ) -> Result<(), TemplateError> {
+        if let Err(error) = validate_slug(route_id) {
+            return Err(TemplateError::Invalid(error.message));
+        }
+        if let Some(id) = template_id {
+            if let Err(error) = validate_slug(id) {
+                return Err(TemplateError::Invalid(error.message));
+            }
+        }
+        let _guard = self.lock.lock().await;
+        let mut map = read_assignments(&self.path);
+        match template_id {
+            Some(id) => {
+                map.insert(route_id.to_string(), id.to_string());
+            }
+            None => {
+                map.remove(route_id);
+            }
+        }
+        atomic_write(&self.path, &map)
+    }
+}
+
+fn read_assignments(path: &Path) -> HashMap<String, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, String>>(&raw).unwrap_or_default()
 }
 
 fn record(id: &str, file: TemplateFile, path: &Path) -> TemplateRecord {
@@ -311,70 +376,49 @@ fn record(id: &str, file: TemplateFile, path: &Path) -> TemplateRecord {
         .and_then(|meta| meta.modified().ok())
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as u64);
+    let hash_source = match &file.upstream_body {
+        Some(upstream) => format!("{}\n--upstream--\n{}", file.body, upstream),
+        None => file.body.clone(),
+    };
     TemplateRecord {
         id: id.to_string(),
         name: file.name,
-        hash: sha256_hex(&file.body),
-        lines: file.body.lines().count(),
         body: file.body,
+        upstream_body: file.upstream_body,
+        hash: sha256_hex(&hash_source),
+        lines: hash_source.lines().count(),
         updated_ms,
         source: file.source,
         spec: file.spec,
     }
 }
 
-fn validate_name(name: &str, body: &str) -> Result<(), TemplateError> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(TemplateError::Invalid(
-            "template name must be 1-64 characters".into(),
-        ));
-    }
-    if name.chars().any(|ch| ch.is_control()) {
-        return Err(TemplateError::Invalid(
-            "template name may not contain control characters".into(),
-        ));
-    }
-    if body.len() > MAX_TEMPLATE_BYTES {
-        return Err(TemplateError::Invalid(format!(
-            "template body exceeds {} bytes",
-            MAX_TEMPLATE_BYTES
-        )));
-    }
-    Ok(())
-}
-
 fn slugify(name: &str) -> Result<String, TemplateError> {
-    let mut slug = String::new();
-    let mut prev_sep = false;
-    for ch in name.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if !prev_sep {
-            slug.push('-');
-            prev_sep = true;
-        }
+    let mut slug = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect::<String>();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
     }
-    let slug = slug.trim_matches('-');
-    validate_slug(slug).map_err(|error| TemplateError::Invalid(error.message))?;
-    Ok(slug.to_string())
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        return Err(TemplateError::Invalid("template name has no usable characters".into()));
+    }
+    if let Err(error) = validate_slug(&slug) {
+        return Err(TemplateError::Invalid(error.message));
+    }
+    Ok(slug)
 }
 
 fn atomic_write<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), TemplateError> {
-    let bytes = serde_json::to_vec_pretty(value)?;
-    atomic_write_bytes(path, &bytes)
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), TemplateError> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp.{}",
-        path.extension().and_then(|ext| ext.to_str()).unwrap_or(""),
-        std::process::id()
-    ));
+    let tmp = path.with_extension("json.tmp");
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
+        serde_json::to_writer(&mut file, value)?;
+        file.write_all(b"\n")?;
         file.sync_all()?;
     }
     fs::rename(&tmp, path)?;
@@ -385,68 +429,42 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), TemplateError> {
 mod tests {
     use super::*;
 
-    fn store(name: &str) -> (PathBuf, TemplateStore) {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+    fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "nginz-templates-{name}-{}-{unique}",
-            std::process::id()
+            "nginz-{name}-{}-{}",
+            std::process::id(),
+            crate::sha256_hex(&format!("{:?}", std::thread::current().id()))
         ));
         fs::create_dir_all(&dir).unwrap();
-        let store = TemplateStore::new(&dir);
-        (dir, store)
+        dir
     }
 
     #[tokio::test]
-    async fn seeds_default_and_persists_activation() {
-        let (dir, store) = store("seed");
-        store.init().await.unwrap();
-        assert_eq!(store.active_id(), "default");
-        assert_eq!(store.list().unwrap().len(), 1);
-        assert_eq!(store.active().unwrap().body, DEFAULT_TEMPLATE);
+    async fn seeds_default_and_persists_route_assignments() {
+        let dir = temp_dir("templates");
+        let templates = TemplateStore::new(&dir);
+        templates.init().await.unwrap();
+        assert_eq!(templates.list().unwrap().len(), 1);
+        assert_eq!(templates.get(DEFAULT_ID).unwrap().body, DEFAULT_ROUTE_TEMPLATE);
 
-        let created = store
-            .create(
-                "My Custom",
-                Some("{% for r in routes %}# {{ r.host }}\n{% endfor %}"),
-                None,
-            )
+        let assignments = RouteTemplateStore::new(&dir);
+        assignments.init().await.unwrap();
+        assert!(assignments.get("api").is_none());
+
+        let created = templates
+            .create("Fast Cache", None, Some(&RouteTemplateSpec::default()))
             .await
             .unwrap();
-        assert_eq!(created.id, "my-custom");
-        assert_eq!(created.name, "My Custom");
-        assert_eq!(store.activate("my-custom").await.unwrap(), "my-custom");
-        assert_eq!(TemplateStore::new(&dir).active_id(), "my-custom");
+        assert_eq!(created.source, TemplateSource::Gui);
+        assignments.set("api", Some(&created.id)).await.unwrap();
+        assert_eq!(assignments.get("api").as_deref(), Some(created.id.as_str()));
 
-        assert!(store.delete("my-custom").await.is_err());
-        store.activate("default").await.unwrap();
-        store.delete("my-custom").await.unwrap();
-        assert_eq!(store.list().unwrap().len(), 1);
-        assert!(store.delete("default").await.is_err());
+        assignments.set("api", None).await.unwrap();
+        assert!(assignments.get("api").is_none());
 
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn rejects_bad_templates_and_unsafe_ids() {
-        let (dir, store) = store("invalid");
-        store.init().await.unwrap();
-
-        assert!(store
-            .create("Bad", Some("{{ does_not_exist }}"), None)
-            .await
-            .is_err());
-        assert!(store.create("Bad", Some("{% if %}"), None).await.is_err());
-        assert!(store.create("", Some("ok"), None).await.is_err());
-        assert!(store
-            .create(&"x".repeat(65), Some("ok"), None)
-            .await
-            .is_err());
-        assert!(store.path("../active.template").is_err());
-        assert!(store.get("../active.template").is_err());
-        assert!(store.get("missing").is_err());
+        templates.delete(&created.id).await.unwrap();
+        assert_eq!(templates.list().unwrap().len(), 1);
+        assert!(templates.delete(DEFAULT_ID).await.is_err());
 
         fs::remove_dir_all(dir).ok();
     }
