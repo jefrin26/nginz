@@ -3,8 +3,8 @@
 //!
 //! A saved template is either raw Minijinja directives (Script) or a typed
 //! `RouteTemplateSpec` (Gui). The compiler produces two fragments:
-//!   - `body`: directives rendered inside `location /` when `$nginz_route`
-//!     selects this route,
+//!   - `body`: directives rendered inside this route's named `location @<key>`
+//!     block when `$nginz_route` selects this route,
 //!   - `upstream_body`: optional lines rendered inside the route's `upstream`
 //!     block (when the GUI defines its own upstream servers).
 
@@ -323,6 +323,11 @@ pub fn compile_route_spec(
     }
     for cidr in &spec.deny {
         out.push_str(&format!("        deny {};\n", safe("deny", cidr)?));
+    }
+    // nginx's access phase allows unmatched clients unless a deny rule exists,
+    // so an allow-list needs an explicit `deny all` to be restrictive.
+    if !spec.allow.is_empty() {
+        out.push_str("        deny all;\n");
     }
     if let Some(realm) = &spec.auth_basic {
         out.push_str(&format!(
@@ -669,8 +674,11 @@ mod tests {
             weight: 2,
             ..Default::default()
         });
-        spec.limit_req_zone = Some("per_ip".into());
+        spec.limit_req_zone = Some("nginz_per_ip".into());
         spec.limit_req_burst = Some(10);
+        spec.proxy_cache = Some("nginz_cache".into());
+        spec.proxy_cache_valid = Some("10m".into());
+        spec.allow.push("10.0.0.0/8".into());
         spec.websocket = true;
         spec.cors = Some(CorsSpec::default());
         spec.headers.push(HeaderSpec {
@@ -681,7 +689,10 @@ mod tests {
 
         let (body, upstream) = compile_route_spec(&spec).unwrap();
         validate_route_template(&body).unwrap();
-        assert!(body.contains("limit_req zone=per_ip burst=10 nodelay;"));
+        assert!(body.contains("limit_req zone=nginz_per_ip burst=10 nodelay;"));
+        assert!(body.contains("proxy_cache nginz_cache;"));
+        assert!(body.contains("allow 10.0.0.0/8;"));
+        assert!(body.contains("deny all;"));
         assert!(body.contains("add_header X-Frame-Options \"DENY\" always;"));
         let upstream = upstream.unwrap();
         assert!(upstream.contains("least_conn;"));

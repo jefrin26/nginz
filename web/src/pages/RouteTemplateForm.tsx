@@ -327,9 +327,15 @@ export function RouteTemplateForm({ spec, onChange }: Props) {
             <input className="form-input mono" value={spec.proxy_send_timeout ?? ""} placeholder="60s"
               onChange={(event) => set("proxy_send_timeout", event.target.value || null)} />
           </Field>
-          <Field label="Cache zone" hint="Shared memory zone name">
-            <input className="form-input mono" value={spec.proxy_cache ?? ""} placeholder="per_ip"
-              onChange={(event) => set("proxy_cache", event.target.value || null)} />
+          <Field label="Cache zone" hint="Built-in nginz_cache zone (100m max)">
+            <select className="form-select" value={spec.proxy_cache ?? ""}
+              onChange={(event) => set("proxy_cache", event.target.value || null)}>
+              <option value="">Disabled</option>
+              <option value="nginz_cache">nginz_cache</option>
+              {spec.proxy_cache && spec.proxy_cache !== "nginz_cache" && (
+                <option value={spec.proxy_cache}>{spec.proxy_cache}</option>
+              )}
+            </select>
           </Field>
           <Field label="Cache validity" hint="e.g. 10m or 200 10m">
             <input className="form-input mono" value={spec.proxy_cache_valid ?? ""} placeholder="10m"
@@ -342,11 +348,17 @@ export function RouteTemplateForm({ spec, onChange }: Props) {
         </div>
       </Section>
 
-      <Section title="Rate limiting" description="Apply an existing nginx limit_req zone to this route.">
+      <Section title="Rate limiting" description="Apply a built-in nginx limit_req zone to this route.">
         <div className="form-grid">
-          <Field label="Zone name">
-            <input className="form-input mono" value={spec.limit_req_zone ?? ""} placeholder="per_ip"
-              onChange={(event) => set("limit_req_zone", event.target.value || null)} />
+          <Field label="Zone name" hint="nginz_per_ip: 10 req/s per client IP">
+            <select className="form-select" value={spec.limit_req_zone ?? ""}
+              onChange={(event) => set("limit_req_zone", event.target.value || null)}>
+              <option value="">Disabled</option>
+              <option value="nginz_per_ip">nginz_per_ip</option>
+              {spec.limit_req_zone && spec.limit_req_zone !== "nginz_per_ip" && (
+                <option value={spec.limit_req_zone}>{spec.limit_req_zone}</option>
+              )}
+            </select>
           </Field>
           <Field label="Burst">
             <input className="form-input" type="number" min={0} value={spec.limit_req_burst ?? ""} placeholder="10"

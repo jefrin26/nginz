@@ -243,7 +243,7 @@ export function TemplateEditor({ initial, create, save, onSaved, onCancel }: Pro
         {mode === "raw" ? (
           <div className="template-help">
             <p>
-              Write directives that run inside <code>location /</code> for the selected route.
+              Write directives that run inside the selected route's named <code>location</code> block.
               Do not add <code>server</code>, <code>location</code>, <code>http</code>, <code>upstream</code>, or <code>events</code> blocks.
             </p>
             <p>

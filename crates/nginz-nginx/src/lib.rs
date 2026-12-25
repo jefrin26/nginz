@@ -84,9 +84,9 @@ fn host_pattern(host: &str) -> String {
         .unwrap_or_else(|| regex_escape(host))
 }
 
-/// Context passed to one per-route template. `body` renders inside the shared
-/// `location /` guarded by `$nginz_route`; `upstream_body` (when present)
-/// renders inside that route's `upstream <upstream_name> {}` block.
+/// Context passed to one per-route template. `body` renders inside that route's
+/// named `location @<key>` block; `upstream_body` (when present) renders inside
+/// that route's `upstream <upstream_name> {}` block.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RouteTemplateCtx<'a> {
     pub id: &'a str,
@@ -313,7 +313,11 @@ pub fn render_routes(
             ));
         }
     }
-    out.push('\n');
+    // Shared http-level zones used by the GUI config maker. Declared once so
+    // `limit_req zone=nginz_per_ip` and `proxy_cache nginz_cache` work on any
+    // route without requiring custom nginx.conf edits.
+    out.push_str("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;\n");
+    out.push_str("proxy_cache_path /tmp/nginz_cache levels=1:2 keys_zone=nginz_cache:10m max_size=100m inactive=10m use_temp_path=off;\n\n");
 
     let mut rendered_entries = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
@@ -381,7 +385,15 @@ pub fn render_routes(
         };
         out.push_str(&format!("upstream {key} {{\n"));
         match &upstream_body {
-            Some(upstream) => out.push_str(upstream),
+            Some(upstream) => {
+                for line in upstream.lines() {
+                    if !line.trim().is_empty() {
+                        out.push_str("    ");
+                        out.push_str(line.trim_start());
+                        out.push('\n');
+                    }
+                }
+            }
             None => out.push_str(&format!("    server {};\n", entry.upstream)),
         }
         out.push_str("}\n\n");
@@ -389,27 +401,35 @@ pub fn render_routes(
     }
 
     out.push_str("map \"$nginz_forwarded_port|$host|$request_uri\" $nginz_route {\n");
-    out.push_str("    default \"\";\n");
+    out.push_str("    default \"nginz_not_found\";\n");
     for (key, pattern, suffix, _) in &rendered_entries {
         out.push_str(&format!("    ~^{pattern}{suffix} {key};\n"));
     }
     out.push_str("}\n\n");
 
+    // Each route's directives run in a real named `location`, not inside an
+    // `if` block: nginx only allows a small subset of directives in `if in
+    // location` (proxy_http_version, timeouts, allow/deny, add_header, etc.
+    // are all rejected there). `try_files` expands `@$nginz_route` to dispatch
+    // to the selected named location without any `if`.
     out.push_str("server {\n");
     out.push_str("    listen 8080 default_server;\n");
     out.push_str("    server_name _;\n\n");
-    out.push_str("    if ($nginz_route = \"\") {\n        return 404;\n    }\n\n");
     out.push_str("    location / {\n");
+    out.push_str("        try_files /dev/null/nginz-route @$nginz_route;\n");
+    out.push_str("    }\n\n");
+    out.push_str("    location @nginz_not_found {\n");
+    out.push_str("        return 404;\n");
+    out.push_str("    }\n");
     for (key, _, _, body) in &rendered_entries {
-        out.push_str(&format!("        if ($nginz_route = \"{key}\") {{\n"));
+        out.push_str(&format!("\n    location @{key} {{\n"));
         for line in body.lines() {
-            out.push_str("    ");
-            out.push_str(line);
+            out.push_str("        ");
+            out.push_str(line.trim_start());
             out.push('\n');
         }
-        out.push_str("        }\n");
+        out.push_str("    }\n");
     }
-    out.push_str("    }\n");
     out.push_str("}\n");
     Ok(out)
 }
@@ -682,6 +702,51 @@ mod tests {
         assert!(validate_route_template("location / { return 200; }").is_err());
         assert!(validate_route_template("proxy_pass http://{{ upstream_name }};").is_ok());
         assert!(validate_route_template("proxy_pass http://{{ typo }};").is_err());
+    }
+
+    #[test]
+    fn dispatch_uses_named_locations_not_if_blocks() {
+        let config = render(&[route()], None).unwrap();
+        assert!(config.contains("limit_req_zone $binary_remote_addr zone=nginz_per_ip:10m rate=10r/s;"));
+        assert!(config.contains("proxy_cache_path /tmp/nginz_cache"));
+        assert!(config.contains("    default \"nginz_not_found\";\n"));
+        assert!(config.contains("        try_files /dev/null/nginz-route @$nginz_route;"));
+        assert!(config.contains("    location @nginz_not_found {\n        return 404;\n    }"));
+        assert!(config.contains("    location @nginz_route_0 {\n"));
+        assert!(config.contains("        proxy_http_version 1.1;\n"));
+        assert!(!config.contains("if ($nginz_route"));
+    }
+
+    #[test]
+    fn gui_spec_directives_render_in_location_context() {
+        use crate::spec::{compile_route_spec, RouteTemplateSpec};
+        let mut spec = RouteTemplateSpec::default();
+        spec.limit_req_zone = Some("nginz_per_ip".into());
+        spec.limit_req_burst = Some(10);
+        spec.proxy_cache = Some("nginz_cache".into());
+        spec.proxy_cache_valid = Some("10m".into());
+        spec.allow.push("10.0.0.0/8".into());
+        let (body, upstream_body) = compile_route_spec(&spec).unwrap();
+        assert!(upstream_body.is_none());
+        let config = render_routes(
+            &[route()],
+            &HashMap::new(),
+            &|_| Ok((body.clone(), None)),
+            None,
+        )
+        .unwrap();
+        let location = config
+            .split("    location @nginz_route_0 {\n")
+            .nth(1)
+            .unwrap()
+            .split("\n    }\n")
+            .next()
+            .unwrap();
+        assert!(location.contains("allow 10.0.0.0/8;"));
+        assert!(location.contains("deny all;"));
+        assert!(location.contains("limit_req zone=nginz_per_ip burst=10 nodelay;"));
+        assert!(location.contains("proxy_cache nginz_cache;"));
+        assert!(location.contains("proxy_http_version 1.1;"));
     }
 
     #[test]

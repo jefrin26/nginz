@@ -1,5 +1,5 @@
-# Default per-route directives. Rendered inside the shared location / when
-# $nginz_route matches this route. Available variables: id, container, host,
+# Default per-route directives. Rendered inside this route's named
+# `location @<key>` block. Available variables: id, container, host,
 # port, upstream_port, path, tls, cert, upstream, upstream_name, key.
 proxy_pass http://{{ upstream_name }};
 proxy_http_version 1.1;

@@ -141,9 +141,12 @@ line. A config that never validates never reaches the running server.
 
 **3. nginx ↔ template** — a compiled-in dispatch skeleton in
 `crates/nginz-nginx/src/lib.rs` plus one saved **per-route fragment** per route.
-Each fragment's `body` is rendered with `minijinja` in strict-undefined mode
-inside the shared `location /` dispatch (`if ($nginz_route = "nginz_route_N")`),
-and optional `upstream_body` replaces that route's `upstream {}` server list.
+A `map` on `$nginz_forwarded_port|$host|$request_uri` selects a key, and
+`try_files /dev/null/nginz-route @$nginz_route` dispatches to that route's named
+`location @nginz_route_N`. Each fragment's `body` is rendered with `minijinja`
+in strict-undefined mode inside that `location`, and optional `upstream_body`
+replaces that route's `upstream {}` server list. Shared `nginz_per_ip` rate-limit
+and `nginz_cache` cache zones are declared at http level for the GUI maker.
 Every value interpolated by the GUI compiler or by `nginz-domain` (hosts,
 paths, slugs, container names, header values) is validated first, because nginx
 config is text and unvalidated text is config injection.
@@ -267,15 +270,16 @@ the trash icon deletes an unused, non-default template.
 
 The editor has a toggle between **Raw nginx config** and **GUI config maker**:
 
-- **Raw nginx config** writes Minijinja route directives rendered inside
-  `location /` when `$nginz_route` selects the route. Whole-config directives
-  (`server`, `location`, `http`, `upstream`, `events`) are rejected.
+- **Raw nginx config** writes Minijinja route directives rendered inside that
+  route's named `location` block. Whole-config directives (`server`, `location`,
+  `http`, `upstream`, `events`) are rejected.
 - **GUI config maker** edits a structured `RouteTemplateSpec` — target
   (discovered upstream, fixed URL, static root, return, redirect), custom
   upstream servers and balancing algorithm, proxy headers and timeouts,
-  caching, rate limits, allow/deny and auth rules, CORS, extra headers and
-  rewrites. The backend compiles it into validated `body` plus optional
-  `upstream_body`; the editor shows the compiled result live.
+  caching (`nginz_cache`), rate limits (`nginz_per_ip`), allow/deny and auth
+  rules, CORS, extra headers and rewrites. The backend compiles it into
+  validated `body` plus optional `upstream_body`; the editor shows the compiled
+  result live.
 
 Switching modes carries the compiled config into raw mode; raw edits that are
 not represented in the structured fields are replaced when saving from the GUI
