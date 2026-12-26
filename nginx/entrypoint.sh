@@ -20,7 +20,22 @@ EOF
 )
 
 mkdir -p "$CONFIG_DIR/inbox" "$CONFIG_DIR/active" "$CONFIG_DIR/status" "$CONFIG_DIR/.tmp" \
-    "$CONFIG_DIR/acme/www/.well-known/acme-challenge"
+    "$CONFIG_DIR/acme/www/.well-known/acme-challenge" "$CONFIG_DIR/ssl/fallback"
+
+FALLBACK_CERT="$CONFIG_DIR/ssl/fallback/fullchain.pem"
+FALLBACK_KEY="$CONFIG_DIR/ssl/fallback/privkey.pem"
+if [ ! -s "$FALLBACK_CERT" ] || [ ! -s "$FALLBACK_KEY" ]; then
+    tmpcert="$CONFIG_DIR/.tmp/fallback-cert.pem"
+    tmpkey="$CONFIG_DIR/.tmp/fallback-key.pem"
+    openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+        -subj "/CN=nginz-fallback" \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        -keyout "$tmpkey" -out "$tmpcert" >/dev/null 2>&1
+    chmod 600 "$tmpkey"
+    chmod 644 "$tmpcert"
+    mv "$tmpkey" "$FALLBACK_KEY"
+    mv "$tmpcert" "$FALLBACK_CERT"
+fi
 
 [ -f "$ACTIVE" ] || printf '%s\n' "$FALLBACK" > "$ACTIVE"
 

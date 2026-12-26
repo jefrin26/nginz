@@ -266,6 +266,7 @@ mod tests {
                 http_port: 80,
                 config_dir: Path::new("/config"),
                 cert_ready: &|_| true,
+                fallback_tls: None,
             },
         )
         .unwrap();
@@ -295,6 +296,7 @@ mod tests {
                 http_port: 80,
                 config_dir: &dir,
                 cert_ready: &|slug| cert_ready(&dir, slug),
+                fallback_tls: None,
             },
         )
         .unwrap();

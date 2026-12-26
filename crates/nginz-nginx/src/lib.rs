@@ -353,6 +353,9 @@ pub struct RenderOptions<'a> {
     pub config_dir: &'a Path,
     /// Returns true when a certificate slug is ready for TLS rendering.
     pub cert_ready: &'a dyn Fn(&str) -> bool,
+    /// Fallback TLS cert/key used to complete HTTPS handshakes when a real cert
+    /// is not ready, so requests can be redirected to HTTP instead of resetting.
+    pub fallback_tls: Option<(&'a str, &'a str)>,
 }
 
 /// Render the complete nginx configuration from discovered routes, their
@@ -499,14 +502,20 @@ pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<St
     }
 
     // One fallback server per published port: serves ACME HTTP-01 challenges
-    // and returns 404 for unknown hosts/paths. If a TLS certificate is ready
-    // on a port, the fallback must also be TLS; otherwise nginx would use a
-    // plain default server for TLS handshakes.
+    // and returns 404 for unknown hosts/paths. If a real TLS certificate is
+    // ready on a port, the fallback must also be TLS. If TLS is expected but no
+    // real cert is ready, use a self-signed fallback cert so HTTPS clients can be
+    // redirected to HTTP instead of getting a connection reset.
     let mut ports: std::collections::BTreeSet<u16> =
         servers.iter().map(|(port, _)| *port).collect();
     ports.insert(options.http_port);
+    // Always listen on 443 when a fallback cert exists so https:// requests get
+    // a redirect to HTTP instead of a connection reset when no real TLS is ready.
+    if options.fallback_tls.is_some() {
+        ports.insert(443);
+    }
     for port in ports {
-        let fallback_cert = servers
+        let real_fallback_cert = servers
             .iter()
             .filter(|(server_port, _)| *server_port == port)
             .filter_map(|server_key| tls_by_server.get(server_key))
@@ -516,15 +525,31 @@ pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<St
                     .flatten()
                     .filter(|slug| (options.cert_ready)(slug))
             });
+        let port_wants_tls = servers
+            .iter()
+            .filter(|(server_port, _)| *server_port == port)
+            .any(|server_key| {
+                tls_by_server
+                    .get(server_key)
+                    .is_some_and(|(wants, _)| *wants)
+            });
+        let fallback_tls = if real_fallback_cert.is_none() && (port_wants_tls || port == 443) {
+            options.fallback_tls
+        } else {
+            None
+        };
         out.push_str("server {\n");
-        if fallback_cert.is_some() {
+        if real_fallback_cert.is_some() || fallback_tls.is_some() {
             out.push_str(&format!("    listen {port} ssl default_server;\n"));
         } else {
             out.push_str(&format!("    listen {port} default_server;\n"));
         }
         out.push_str("    server_name _;\n");
-        if let Some(cert) = fallback_cert {
+        if let Some(cert) = real_fallback_cert {
             let (fullchain, privkey) = cert_paths_at(options.config_dir, cert)?;
+            out.push_str(&format!("    ssl_certificate {fullchain};\n"));
+            out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
+        } else if let Some((fullchain, privkey)) = fallback_tls {
             out.push_str(&format!("    ssl_certificate {fullchain};\n"));
             out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
         }
@@ -532,7 +557,18 @@ pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<St
         out.push_str("        root /config/acme/www;\n");
         out.push_str("    }\n");
         out.push_str("    location / {\n");
-        out.push_str("        return 404;\n");
+        if fallback_tls.is_some() {
+            if options.http_port == 80 {
+                out.push_str("        return 302 http://$host$request_uri;\n");
+            } else {
+                out.push_str(&format!(
+                    "        return 302 http://$host:{}$request_uri;\n",
+                    options.http_port
+                ));
+            }
+        } else {
+            out.push_str("        return 404;\n");
+        }
         out.push_str("    }\n");
         out.push_str("}\n\n");
     }
@@ -547,21 +583,24 @@ pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<St
             .get(&(*port, host.clone()))
             .cloned()
             .unwrap_or((false, None));
-        let tls = wants_tls
-            && cert
-                .as_deref()
-                .is_some_and(|slug| (options.cert_ready)(slug));
+        let ready_cert = cert.as_deref().filter(|slug| (options.cert_ready)(slug));
+        let tls = wants_tls && ready_cert.is_some();
+        let pending_tls = wants_tls && !tls && options.fallback_tls.is_some();
 
         out.push_str("server {\n");
-        if tls {
+        if tls || pending_tls {
             out.push_str(&format!("    listen {port} ssl;\n"));
         } else {
             out.push_str(&format!("    listen {port};\n"));
         }
         out.push_str(&format!("    server_name {host};\n"));
         if tls {
-            let cert = cert.as_deref().unwrap_or_default();
+            let cert = ready_cert.unwrap_or_default();
             let (fullchain, privkey) = cert_paths_at(options.config_dir, cert)?;
+            out.push_str(&format!("    ssl_certificate {fullchain};\n"));
+            out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
+        } else if pending_tls {
+            let (fullchain, privkey) = options.fallback_tls.unwrap();
             out.push_str(&format!("    ssl_certificate {fullchain};\n"));
             out.push_str(&format!("    ssl_certificate_key {privkey};\n"));
         }
@@ -569,22 +608,35 @@ pub fn render_routes(routes: &[Route], options: &RenderOptions<'_>) -> Result<St
         out.push_str("        root /config/acme/www;\n");
         out.push_str("    }\n\n");
         out.push_str("    location / {\n");
-        out.push_str("        try_files /dev/null/nginz-route @$nginz_route;\n");
-        out.push_str("    }\n\n");
-        out.push_str("    location @nginz_not_found {\n");
-        out.push_str("        return 404;\n");
-        out.push_str("    }\n");
-        for entry in rendered
-            .iter()
-            .filter(|entry| entry.server_key == (*port, host.clone()))
-        {
-            out.push_str(&format!("\n    location @{} {{\n", entry.key));
-            for line in entry.body.lines() {
-                out.push_str("        ");
-                out.push_str(line.trim_start());
-                out.push('\n');
+        if pending_tls {
+            if options.http_port == 80 {
+                out.push_str("        return 302 http://$host$request_uri;\n");
+            } else {
+                out.push_str(&format!(
+                    "        return 302 http://$host:{}$request_uri;\n",
+                    options.http_port
+                ));
             }
+        } else {
+            out.push_str("        try_files /dev/null/nginz-route @$nginz_route;\n");
+        }
+        out.push_str("    }\n");
+        if !pending_tls {
+            out.push_str("\n    location @nginz_not_found {\n");
+            out.push_str("        return 404;\n");
             out.push_str("    }\n");
+            for entry in rendered
+                .iter()
+                .filter(|entry| entry.server_key == (*port, host.clone()))
+            {
+                out.push_str(&format!("\n    location @{} {{\n", entry.key));
+                for line in entry.body.lines() {
+                    out.push_str("        ");
+                    out.push_str(line.trim_start());
+                    out.push('\n');
+                }
+                out.push_str("    }\n");
+            }
         }
         out.push_str("}\n\n");
     }
@@ -603,6 +655,7 @@ pub fn render(routes: &[Route], console: Option<&ConsoleVhost>) -> Result<String
             http_port: 80,
             config_dir: Path::new("/config"),
             cert_ready: &|_| false,
+            fallback_tls: None,
         },
     )
 }
@@ -754,15 +807,34 @@ mod tests {
     }
 
     #[test]
-    fn tls_route_stays_http_only_until_cert_is_issued() {
+    fn tls_route_uses_fallback_cert_and_redirects_until_real_cert_is_ready() {
         let mut r = route();
         r.tls = true;
         r.port = 443;
         r.cert = Some("wildcard".into());
-        let config = render(&[r.clone()], None).unwrap();
+        let config = render_routes(
+            &[r.clone()],
+            &RenderOptions {
+                assignments: &HashMap::new(),
+                lookup: &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+                console: None,
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|_| false,
+                fallback_tls: Some((
+                    "/config/ssl/fallback/fullchain.pem",
+                    "/config/ssl/fallback/privkey.pem",
+                )),
+            },
+        )
+        .unwrap();
         assert!(config.contains(r"443\|api\.example\.com\|/"));
-        assert!(!config.contains("ssl_certificate"));
-        assert!(config.contains("listen 443;\n    server_name api.example.com;"));
+        assert!(config.contains("listen 443 ssl;\n    server_name api.example.com;"));
+        assert!(config.contains("ssl_certificate /config/ssl/fallback/fullchain.pem;"));
+        assert!(config.contains("ssl_certificate_key /config/ssl/fallback/privkey.pem;"));
+        assert!(config.contains("return 302 http://$host$request_uri;"));
+        assert!(!config.contains("proxy_pass http://nginz_route_0;"));
+        assert!(!config.contains("listen 443;\n    server_name api.example.com;"));
 
         let ready = render_routes(
             &[r],
@@ -773,6 +845,10 @@ mod tests {
                 http_port: 80,
                 config_dir: Path::new("/config"),
                 cert_ready: &|slug| slug == "wildcard",
+                fallback_tls: Some((
+                    "/config/ssl/fallback/fullchain.pem",
+                    "/config/ssl/fallback/privkey.pem",
+                )),
             },
         )
         .unwrap();
@@ -781,6 +857,36 @@ mod tests {
         assert!(
             ready.contains("ssl_certificate_key /config/letsencrypt/live/wildcard/privkey.pem;")
         );
+        assert!(!ready.contains("ssl_certificate /config/ssl/fallback/fullchain.pem;"));
+        assert!(!ready.contains("return 302 http://$host$request_uri;"));
+        assert!(ready.contains("proxy_pass http://nginz_route_0;"));
+    }
+
+    #[test]
+    fn pending_https_fallback_server_redirects_unknown_hosts() {
+        let mut r = route();
+        r.tls = true;
+        r.port = 443;
+        r.cert = Some("wildcard".into());
+        let config = render_routes(
+            &[r],
+            &RenderOptions {
+                assignments: &HashMap::new(),
+                lookup: &|_| Ok((DEFAULT_ROUTE_TEMPLATE.to_string(), None)),
+                console: None,
+                http_port: 80,
+                config_dir: Path::new("/config"),
+                cert_ready: &|_| false,
+                fallback_tls: Some((
+                    "/config/ssl/fallback/fullchain.pem",
+                    "/config/ssl/fallback/privkey.pem",
+                )),
+            },
+        )
+        .unwrap();
+        assert!(config.contains("listen 443 ssl default_server;"));
+        assert!(config.contains("ssl_certificate /config/ssl/fallback/fullchain.pem;"));
+        assert!(config.contains("return 302 http://$host$request_uri;"));
     }
 
     #[test]
@@ -834,6 +940,7 @@ mod tests {
                 http_port: 80,
                 config_dir: Path::new("/config"),
                 cert_ready: &|slug| slug == "wildcard",
+                fallback_tls: None,
             },
         )
         .unwrap();
@@ -890,6 +997,7 @@ mod tests {
                 http_port: 80,
                 config_dir: Path::new("/config"),
                 cert_ready: &|_| false,
+                fallback_tls: None,
             },
         )
         .unwrap();
@@ -958,6 +1066,7 @@ mod tests {
                 http_port: 80,
                 config_dir: Path::new("/config"),
                 cert_ready: &|_| false,
+                fallback_tls: None,
             },
         )
         .unwrap();

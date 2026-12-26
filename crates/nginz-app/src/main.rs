@@ -310,6 +310,16 @@ async fn reconcile_once(
             .ok_or_else(|| format!("template '{id}' not found"))
     };
     let assignments = state.assignments.all();
+    let fallback_cert = state.config_dir.join("ssl/fallback/fullchain.pem");
+    let fallback_key = state.config_dir.join("ssl/fallback/privkey.pem");
+    let fallback_tls = if fallback_cert.is_file() && fallback_key.is_file() {
+        Some((
+            fallback_cert.to_string_lossy().into_owned(),
+            fallback_key.to_string_lossy().into_owned(),
+        ))
+    } else {
+        None
+    };
     let rendered = match render_routes(
         &discovery.routes,
         &RenderOptions {
@@ -319,6 +329,9 @@ async fn reconcile_once(
             http_port: edge.http_port,
             config_dir: &state.config_dir,
             cert_ready: &|slug| cert_ready(&state.config_dir, slug),
+            fallback_tls: fallback_tls
+                .as_ref()
+                .map(|(cert, key)| (cert.as_str(), key.as_str())),
         },
     ) {
         Ok(rendered) => rendered,
